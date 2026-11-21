@@ -31,6 +31,17 @@ class ParseReportTest(unittest.TestCase):
             report_date=date(2026, 11, 20), closing_price=7175.83, forward_pe=17.1,
             trailing_pe=22.9, next_year=2027, next_year_growth_pct=16.4))
 
+    def test_closing_price_ignores_year_end_price_forecast(self):
+        # From the Dec 12, 2024 issue, which forecasts a closing price before stating the actual one.
+        forecast = ('Industry analysts in aggregate predict the S&P 500 will have a closing price of '
+                    '6,678.18 in 12 months. ')
+        text = REPORT_TEXT.replace('EARNINGS INSIGHT', 'EARNINGS INSIGHT ' + forecast, 1)
+        self.assertEqual(FactSetEarningsService.parse_report(text).closing_price, 7175.83)
+
+    def test_closing_price_below_target_and_yesterdays_wording(self):
+        text = REPORT_TEXT.replace('26.8% above the closing price of', '2.0% below yesterday’s closing price of')
+        self.assertEqual(FactSetEarningsService.parse_report(text).closing_price, 7175.83)
+
     def test_projected_decline_is_negative_growth(self):
         text = REPORT_TEXT.replace(
             'For CY 2027, analysts are projecting earnings growth of 16.4%',

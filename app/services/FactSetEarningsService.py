@@ -140,8 +140,11 @@ class FactSetEarningsService:
 
         return EarningsInsightReport(
             report_date=report_date,
-            closing_price=float(_search(r'closing price of ([\d,]+\.\d+)', text,
-                                        'closing price').replace(',', '')),
+            # The index's actual close, as in "...26.8% above the closing price of
+            # 7,175.83". Anchored to that comparison because year-end issues also
+            # forecast a "closing price of 6,678.18 in 12 months".
+            closing_price=float(_search(r'(?:above|below) (?:the|yesterday[’\']s) closing price of ([\d,]+\.\d+)',
+                                        text, 'closing price').replace(',', '')),
             forward_pe=float(_search(r'forward 12-month P/E ratio for the S&P 500 is (\d+\.\d+)',
                                      text, 'forward P/E')),
             trailing_pe=float(_search(r'trailing 12-month P/E ratio is (\d+\.\d+)', text,
