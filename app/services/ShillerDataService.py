@@ -1,11 +1,13 @@
 import os
 import time
-import urllib
 from datetime import datetime
+from urllib.parse import urljoin
 
 import numpy as np
 import pandas as pd
 import pickle
+import requests
+from bs4 import BeautifulSoup
 
 from flask import current_app
 from sklearn.linear_model import LinearRegression
@@ -19,10 +21,15 @@ from app.shared.database import db
 from app.models.Coefficients import Coefficients
 from app.models.RegressionData import RegressionData
 
+_HEADERS = {'User-Agent': 'Mozilla/5.0'}
+_OLE2_SIGNATURE = b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'
+
 
 class ShillerDataService:
-    schiller_data_url = "https://img1.wsimg.com/blobby/go/e5e77e0b-59d1-44d9-ab25-4763ac982e53/downloads/ie_data.xls"
-    # schiller_data_url = "http://www.econ.yale.edu//~shiller/data/ie_data.xls"
+    # Shiller's site links to the current ie_data.xls. Each upload gets a new
+    # URL, so the link is looked up from this page on every refresh instead of
+    # being hard-coded (a hard-coded link stopped updating in Sep 2024).
+    shiller_page_url = "https://shillerdata.com/"
     file = "../shiller.xls"
     shiller_df = pd.DataFrame()
     incomplete_data = pd.DataFrame()
@@ -80,13 +87,18 @@ class ShillerDataService:
         use_existing = False
         if not os.path.exists(cls.file):
             print('Retrieving new shiller data file')
-            urllib.request.urlretrieve(cls.schiller_data_url, cls.file)
+            cls.fetch_data_file()
         else:
             modified = os.path.getmtime(cls.file)
             dayssince = (time.time() - modified) / 3600 / 24
             if dayssince > 10:
                 print('Retrieving new shiller data file')
-                urllib.request.urlretrieve(cls.schiller_data_url, cls.file)
+                try:
+                    cls.fetch_data_file()
+                except Exception:
+                    # A stale model beats failing startup; retry next refresh.
+                    logging.getLogger(__name__).exception(
+                        'Refreshing Shiller data failed; using existing %s', cls.file)
             else:
                 print('Use existing stored model')
                 use_existing = True
@@ -109,6 +121,36 @@ class ShillerDataService:
             cls.shiller_df = df.drop(df.index[:i])
             cls.last_date = last_date
         return use_existing
+
+    @classmethod
+    def fetch_data_file(cls, session=None):
+        """Download the current ie_data.xls linked from Shiller's site to cls.file."""
+        http = session or requests
+        page = http.get(cls.shiller_page_url, headers=_HEADERS, timeout=30)
+        page.raise_for_status()
+        data_url = cls.find_data_url(page.text)
+
+        response = http.get(data_url, headers=_HEADERS, timeout=120)
+        response.raise_for_status()
+        # Legacy .xls files are OLE2 compound documents.
+        if not response.content.startswith(_OLE2_SIGNATURE):
+            raise RuntimeError(f"{data_url} did not return an .xls file")
+
+        # Write to a temp file and swap it in, so a failed download never
+        # leaves a truncated shiller.xls behind.
+        partial = cls.file + '.partial'
+        with open(partial, 'wb') as f:
+            f.write(response.content)
+        os.replace(partial, cls.file)
+
+    @classmethod
+    def find_data_url(cls, html):
+        """Return the absolute URL of the ie_data.xls link in Shiller's page."""
+        for link in BeautifulSoup(html, 'html.parser').find_all('a', href=True):
+            href = link['href']
+            if 'ie_data.xls' in href:
+                return urljoin(cls.shiller_page_url, href)
+        raise RuntimeError(f"no ie_data.xls link found on {cls.shiller_page_url}")
 
     @classmethod
     def get_fitted_regression_data(cls):
