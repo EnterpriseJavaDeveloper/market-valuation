@@ -1,3 +1,6 @@
 .env
 ml_model_regression.pkl
 shiller.xls
+
+# venv
+.venv/
