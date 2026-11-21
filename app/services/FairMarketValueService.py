@@ -5,7 +5,7 @@ from dateutil.relativedelta import relativedelta
 
 from app.services.FactSetEarningsService import FactSetEarningsService
 from app.services.MarketValueService import MarketValueService
-from app.services.ShillerDataService import ShillerDataService
+from app.services.ShillerDataService import MonthNotFinal, ShillerDataService
 from app.services.StockQuoteService import StockQuoteService
 from app.services.valuation_models import MODELS, get_model
 from app.shared.database import db
@@ -73,58 +73,47 @@ class FairMarketValueService:
             valued_diff = (calculated_price - market_open) / calculated_price * 100
         return {"valued": valued_string, "diff": valued_diff}
 
-    @classmethod
-    def save_fair_market_value(cls):
-        """Save today's valuation under every registered model that has none from the past day."""
-        with current_app.app_context():
-            since = datetime.now().date() - timedelta(days=1)
-            for name in MODELS:
-                if Earnings.query.filter(Earnings.model == name, Earnings.event_time > since).first():
-                    current_app.logger.info(f"Earnings have already been saved for today ({name} model).")
-                    continue
-                stock_data = MarketValueService.download_market_values()
-                stock_quote_data = StockQuoteService.download_quote('^GSPC', '1d', '1m')
-                stock_valuation = cls.calculate_fair_market_value(name)
-                db.session.add(_earnings_row(stock_valuation, stock_data.treasury_yield,
-                                             stock_quote_data.open, datetime.now(), name))
-                db.session.commit()
+    # The saved valuation history starts here (the app's first saved valuations
+    # were in Nov 2023). Earlier months are covered by the Shiller history.
+    first_valuation_month = date(2023, 11, 1)
 
     @classmethod
-    def backfill_missing_months(cls, today=None):
-        """Save a valuation for each finished month the app has no row for.
+    def save_monthly_valuations(cls, today=None):
+        """Save one valuation per registered model for each finished month that has none.
 
-        The history chart takes Shiller's data up to its last complete month,
-        then the last saved earnings row of each later month. Months the app
-        was not running for would otherwise be gaps, so each is valued as of
-        its last day: earnings from the FactSet report published by then, and
-        price and 10-year yield from that month's Shiller row (the same
-        monthly averages the rest of the chart uses).
+        Each month gets a single row per model, dated the 1st, so the saved
+        history has a consistent monthly interval. A month is saved only once
+        it has ended, valued with that month's data: Shiller's monthly average
+        price and 10-year yield (the convention of the chart's Shiller history,
+        whose points are also dated the 1st), the Shiller dividend for that
+        month, and the FactSet report published by the month's last day.
+        Months missed while the app was not running are filled the same way.
         """
         today = today or date.today()
-        last_shiller_month = datetime.strptime(
-            ShillerDataService.initialize_shiller_data()['lastdate'], '%Y/%m/%d').date()
-        dividend = ShillerDataService.latest_dividend()
-
-        month = last_shiller_month + relativedelta(months=1)
         current_month = today.replace(day=1)
+        month = cls.first_valuation_month
         saved = []
         while month < current_month:
             missing = [m for m in MODELS.values() if not cls._has_row_in_month(month, m.name)]
             if missing:
-                saved += cls._backfill_month(month, missing, dividend)
+                saved += cls._save_month(month, missing)
             month += relativedelta(months=1)
-        current_app.logger.info(f'Backfilled valuations for: {[f"{m:%Y-%m} {n}" for m, n in saved]}')
+        current_app.logger.info(f'Saved monthly valuations for: {[f"{m:%Y-%m} {n}" for m, n in saved]}')
         return saved
 
     @classmethod
-    def _backfill_month(cls, month, valuation_models, dividend):
+    def _save_month(cls, month, valuation_models):
         """Value one month under each given model; returns the (month, model) pairs saved."""
         month_end = month + relativedelta(months=1) - timedelta(days=1)
         try:
             market = ShillerDataService.month_market_data(month)
+            dividend = ShillerDataService.latest_dividend(as_of=month)
             earnings_data = FactSetEarningsService.compute_earnings(FactSetEarningsService.report_as_of(month_end))
+        except MonthNotFinal as e:
+            current_app.logger.info(f'Waiting to value {month:%Y-%m}: {e}')
+            return []
         except Exception:
-            current_app.logger.exception(f'Could not gather inputs to backfill {month:%Y-%m}')
+            current_app.logger.exception(f'Could not gather inputs to value {month:%Y-%m}')
             return []
         stock_data = MarketData(
             pe_ratio=market.price / earnings_data['trailing'],
@@ -138,15 +127,14 @@ class FairMarketValueService:
             try:
                 valuation = cls.value(stock_data, earnings_data, market.price, valuation_model,
                                       ShillerDataService.coefficients(valuation_model.name), month_end)
-                # Stamped at the market close on the month's last day.
                 db.session.add(_earnings_row(valuation, market.treasury_yield, market.price,
-                                             datetime.combine(month_end, time(16, 0)), valuation_model.name))
+                                             datetime.combine(month, time()), valuation_model.name))
                 db.session.commit()
                 saved.append((month, valuation_model.name))
             except Exception:
                 db.session.rollback()
                 current_app.logger.exception(
-                    f'Could not backfill {month:%Y-%m} for the {valuation_model.name} model')
+                    f'Could not value {month:%Y-%m} for the {valuation_model.name} model')
         return saved
 
     @classmethod

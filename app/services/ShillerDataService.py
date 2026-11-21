@@ -2,6 +2,8 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import date
+
+from dateutil.relativedelta import relativedelta
 from urllib.parse import urljoin
 
 import numpy as np
@@ -29,6 +31,10 @@ class DividendData:
     dividend: float
     growth_pct: float
     as_of: date
+
+
+class MonthNotFinal(ValueError):
+    """Shiller's average for the month still covers only part of it."""
 
 
 @dataclass(frozen=True)
@@ -191,17 +197,18 @@ class ShillerDataService:
         cls.last_date = last_date
 
     @classmethod
-    def latest_dividend(cls):
-        """Latest S&P 500 dividend in the Shiller data and its year-over-year growth."""
+    def latest_dividend(cls, as_of=None):
+        """Latest S&P 500 dividend in the Shiller data, at or before the month
+        as_of if given, and its year-over-year growth."""
         if not os.path.exists(cls.file):
             cls.fetch_data_file()
         df = pd.read_excel(cls.file, sheet_name='Data', skiprows=range(0, 7), skipfooter=1, usecols='A:D')
-        return cls.dividend_from_frame(df)
+        return cls.dividend_from_frame(df, as_of)
 
     @classmethod
-    def dividend_from_frame(cls, df):
+    def dividend_from_frame(cls, df, as_of=None):
         """Latest monthly dividend (column D, annualized, nominal) and its growth
-        over the same month a year earlier.
+        over the same month a year earlier; only months at or before as_of count.
 
         Shiller fills D monthly by interpolating between quarterly reports, and
         leaves it blank for the most recent months, which are skipped.
@@ -210,10 +217,11 @@ class ShillerDataService:
         by_month = {}
         for raw_date, dividend in zip(df['Date'], dividends):
             month = _shiller_month(raw_date)
-            if month is not None and pd.notna(dividend):
+            if month is not None and pd.notna(dividend) and (as_of is None or month <= as_of):
                 by_month[month] = float(dividend)
         if not by_month:
-            raise ValueError(f"no dividend data in {cls.file}")
+            raise ValueError(f"no dividend data in {cls.file}"
+                             + (f" at or before {as_of:%Y-%m}" if as_of else ""))
 
         latest = max(by_month)
         year_ago = date(latest.year - 1, latest.month, 1)
@@ -224,7 +232,7 @@ class ShillerDataService:
 
     @classmethod
     def month_market_data(cls, month):
-        """Nominal S&P price and 10-year yield for a month (monthly averages).
+        """Nominal S&P price and 10-year yield for a finished month (monthly averages).
 
         Shiller publishes these for recent months before that month's
         dividend and earnings are in, so they cover months after last_date.
@@ -235,13 +243,24 @@ class ShillerDataService:
 
     @classmethod
     def month_market_data_from_frame(cls, df, month):
+        """The month's price and yield, once Shiller's average for it is final.
+
+        Shiller's newest row is the average of the month so far, so a month
+        counts as final only once the file also has a row for the month after.
+        """
+        rows = {}
         for raw_date, price, rate in zip(df['Date'], pd.to_numeric(df['P'], errors='coerce'),
                                          pd.to_numeric(df['Rate GS10'], errors='coerce')):
-            if _shiller_month(raw_date) == month:
-                if pd.isna(price) or pd.isna(rate):
-                    break
-                return MonthMarketData(price=float(price), treasury_yield=float(rate))
-        raise ValueError(f"no Shiller price and 10-year yield for {month:%Y-%m} in {cls.file}")
+            m = _shiller_month(raw_date)
+            if m is not None and pd.notna(price) and pd.notna(rate):
+                rows[m] = MonthMarketData(price=float(price), treasury_yield=float(rate))
+        if month not in rows:
+            raise ValueError(f"no Shiller price and 10-year yield for {month:%Y-%m} in {cls.file}")
+        following = month + relativedelta(months=1)
+        if following not in rows:
+            raise MonthNotFinal(f"Shiller's {month:%Y-%m} average is not final yet "
+                                f"(no {following:%Y-%m} row in {cls.file})")
+        return rows[month]
 
     @classmethod
     def fetch_data_file(cls, session=None):

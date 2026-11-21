@@ -1,6 +1,7 @@
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 from app.services.FactSetEarningsService import EarningsInsightReport, FactSetEarningsService
 
@@ -41,9 +42,21 @@ class ParseReportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'trailing P/E'):
             FactSetEarningsService.parse_report(text)
 
-    def test_missing_next_year_projection_is_an_error(self):
-        text = REPORT_TEXT.replace('For CY 2027', 'For CY 2028')
-        with self.assertRaisesRegex(ValueError, 'CY 2027'):
+    def test_before_next_year_is_projected_assumes_this_years_growth(self):
+        # Jan-May reports only project the current year (e.g. Jan 2024 gives CY 2024 alone).
+        text = REPORT_TEXT.replace('For CY 2027, analysts are projecting earnings growth of 16.4%', '')
+        report = FactSetEarningsService.parse_report(text)
+        self.assertEqual(report.next_year, 2027)
+        self.assertEqual(report.next_year_growth_pct, 33.7)
+        self.assertTrue(report.next_year_growth_assumed)
+
+    def test_projected_next_year_is_not_assumed(self):
+        self.assertFalse(FactSetEarningsService.parse_report(REPORT_TEXT).next_year_growth_assumed)
+
+    def test_no_projection_at_all_is_an_error(self):
+        text = (REPORT_TEXT.replace('For CY 2027', 'For CY 2028')
+                .replace('For CY 2026, analysts are projecting', 'For CY 2026, analysts expect'))
+        with self.assertRaisesRegex(ValueError, 'CY 2026 or CY 2027'):
             FactSetEarningsService.parse_report(text)
 
     @unittest.skipUnless(LOCAL_REPORT.exists(), 'local FactSet PDF not present')
@@ -126,3 +139,33 @@ class FetchLatestReportTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReportAsOfTest(unittest.TestCase):
+    """Falling back to an earlier report when the newest lacks a figure."""
+
+    def _run(self, available, texts, as_of=date(2024, 6, 30)):
+        session = _FakeSession(available)
+        with mock.patch.object(FactSetEarningsService, 'extract_text',
+                               side_effect=lambda pdf: texts[pdf.split(b' ', 1)[1].decode()]):
+            return FactSetEarningsService.report_as_of(as_of, session=session), session
+
+    def test_uses_newest_report_that_parses(self):
+        no_price = REPORT_TEXT.replace('closing price of', 'close of')
+        report, session = self._run(
+            {'EarningsInsight_112726A.pdf', 'EarningsInsight_112026A.pdf'},
+            {'EarningsInsight_112726A.pdf': no_price.replace('November 20, 2026', 'November 27, 2026'),
+             'EarningsInsight_112026A.pdf': REPORT_TEXT},
+            as_of=date(2026, 11, 30))
+        self.assertEqual(report.report_date, date(2026, 11, 20))
+        self.assertEqual(report.closing_price, 7175.83)
+
+    def test_gives_up_after_three_unusable_reports(self):
+        names = [f'EarningsInsight_06{d:02d}24A.pdf' for d in (28, 21, 14, 7)]
+        no_price = REPORT_TEXT.replace('closing price of', 'close of')
+        with self.assertRaisesRegex(ValueError, 'no usable FactSet report.*closing price'):
+            self._run(set(names), {n: no_price for n in names})
+
+    def test_no_report_in_window_is_an_error(self):
+        with self.assertRaisesRegex(RuntimeError, 'no FactSet Earnings Insight report found'):
+            self._run(set(), {})

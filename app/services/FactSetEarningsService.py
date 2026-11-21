@@ -42,6 +42,11 @@ REPORT_LOOKBACK_DAYS = 21
 _download_lock = threading.Lock()
 
 
+# Reports occasionally leave out a figure the parser needs (two 2024 reports
+# have no closing-price sentence); fall back to this many earlier reports.
+REPORTS_TO_TRY = 3
+
+
 @dataclass(frozen=True)
 class EarningsInsightReport:
     report_date: date
@@ -50,6 +55,9 @@ class EarningsInsightReport:
     trailing_pe: float
     next_year: int
     next_year_growth_pct: float
+    # FactSet starts projecting next year's growth only around June. Before
+    # then, next year is assumed to grow at the current year's projected rate.
+    next_year_growth_assumed: bool = False
 
 
 class FactSetEarningsService:
@@ -64,32 +72,49 @@ class FactSetEarningsService:
     @classmethod
     @cache.cached(timeout=86400, key_prefix='factset_earnings')
     def _download_earnings_cached(cls):
-        pdf_bytes = cls.fetch_latest_report()
-        report = cls.parse_report(cls.extract_text(pdf_bytes))
-        return cls.compute_earnings(report)
+        return cls.compute_earnings(cls.report_as_of(date.today()))
 
     @classmethod
-    def report_as_of(cls, as_of):
-        """The report that was newest on as_of, parsed."""
-        return cls.parse_report(cls.extract_text(cls.fetch_latest_report(today=as_of)))
+    def report_as_of(cls, as_of, session=None):
+        """The newest report published on or before as_of that parses.
+
+        Falls back to earlier reports (up to REPORTS_TO_TRY) when one lacks a
+        figure the parser needs.
+        """
+        problems = []
+        for report_date, pdf_bytes in cls.candidate_reports(as_of, session):
+            try:
+                return cls.parse_report(cls.extract_text(pdf_bytes))
+            except ValueError as e:
+                problems.append(f"{report_date:%Y-%m-%d}: {e}")
+                if len(problems) >= REPORTS_TO_TRY:
+                    break
+        if not problems:
+            raise RuntimeError(f"no FactSet Earnings Insight report found in the "
+                               f"{REPORT_LOOKBACK_DAYS} days before {as_of:%Y-%m-%d}")
+        raise ValueError("no usable FactSet report: " + "; ".join(problems))
 
     @classmethod
     def fetch_latest_report(cls, today=None, session=None):
         """Download the newest report published on or before today."""
+        for _, pdf_bytes in cls.candidate_reports(today, session):
+            return pdf_bytes
+        raise RuntimeError(
+            f"no FactSet Earnings Insight report found in the last {REPORT_LOOKBACK_DAYS} days")
+
+    @classmethod
+    def candidate_reports(cls, today=None, session=None):
+        """Yield (publication date, PDF bytes) for each report in the lookback window, newest first."""
         today = today or date.today()
         http = session or requests
-        tried = []
         for days_back in range(REPORT_LOOKBACK_DAYS + 1):
-            stamp = (today - timedelta(days=days_back)).strftime('%m%d%y')
+            day = today - timedelta(days=days_back)
             for suffix in REPORT_SUFFIXES:
-                url = REPORT_URL.format(stamp=stamp, suffix=suffix)
+                url = REPORT_URL.format(stamp=day.strftime('%m%d%y'), suffix=suffix)
                 response = http.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=30)
                 if response.status_code == 200 and response.content.startswith(b'%PDF'):
-                    return response.content
-                tried.append(response.status_code)
-        raise RuntimeError(
-            f"no FactSet Earnings Insight report found in the last {REPORT_LOOKBACK_DAYS} days "
-            f"({len(tried)} URLs tried)")
+                    yield day, response.content
+                    break  # one report per day
 
     @classmethod
     def extract_text(cls, pdf_bytes):
@@ -105,14 +130,13 @@ class FactSetEarningsService:
         report_date = datetime.strptime(
             _search(r'([A-Z][a-z]+ \d{1,2}, \d{4})', text, 'report date'), '%B %d, %Y').date()
         next_year = report_date.year + 1
-        growth_match = re.search(
-            rf'For CY {next_year}, analysts are projecting (?:an )?earnings (growth|decline) of '
-            rf'(\d+(?:\.\d+)?)%', text)
-        if not growth_match:
-            raise ValueError(f"FactSet report has no CY {next_year} earnings projection")
-        growth = float(growth_match.group(2))
-        if growth_match.group(1) == 'decline':
-            growth = -growth
+        growth = _projected_growth(text, next_year)
+        assumed = growth is None
+        if assumed:
+            growth = _projected_growth(text, report_date.year)
+            if growth is None:
+                raise ValueError(f"FactSet report has no CY {report_date.year} or CY {next_year} "
+                                 f"earnings projection")
 
         return EarningsInsightReport(
             report_date=report_date,
@@ -124,6 +148,7 @@ class FactSetEarningsService:
                                       'trailing P/E')),
             next_year=next_year,
             next_year_growth_pct=growth,
+            next_year_growth_assumed=assumed,
         )
 
     @classmethod
@@ -146,6 +171,16 @@ class FactSetEarningsService:
             'blended_date': report.report_date + relativedelta(months=6),
             'max': next_year_eps, 'max_date': date(report.next_year, 12, 31),
         }
+
+
+def _projected_growth(text, year):
+    """Analysts' projected earnings growth for a calendar year, in percent, or None."""
+    match = re.search(rf'For CY {year}, analysts are projecting (?:an )?earnings (growth|decline) of '
+                      rf'(-?\d+(?:\.\d+)?)%', text)
+    if not match:
+        return None
+    growth = float(match.group(2))
+    return -abs(growth) if match.group(1) == 'decline' else growth
 
 
 def _search(pattern, text, what):

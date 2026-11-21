@@ -11,7 +11,7 @@ from flask import Flask
 from app.models.MarketData import MarketData
 from app.services import FairMarketValueService as fmv_module
 from app.services.FairMarketValueService import FairMarketValueService
-from app.services.ShillerDataService import DividendData, MonthMarketData, ShillerDataService
+from app.services.ShillerDataService import DividendData, MonthMarketData, MonthNotFinal, ShillerDataService
 from app.services.valuation_models import MODELS
 
 LINEAR = SimpleNamespace(intercept=-430.0, treasury=-43.6, dividend=34.2, earnings=14.0)
@@ -73,13 +73,18 @@ class ValueTest(unittest.TestCase):
 
 class MonthMarketDataTest(unittest.TestCase):
 
+    # Shiller's newest row (Nov) is a partial-month average; Dec has no data yet.
     FRAME = pd.DataFrame({'Date': [2026.09, 2026.1, 2026.11, 2026.12],
                           'P': [7669.41, 7726.69, 7619.38, np.nan],
                           'Rate GS10': [4.99, 5.13, 4.88, np.nan]})
 
-    def test_october_row(self):
+    def test_finished_month(self):
         data = ShillerDataService.month_market_data_from_frame(self.FRAME, date(2026, 10, 1))
         self.assertEqual(data, MonthMarketData(price=7726.69, treasury_yield=5.13))
+
+    def test_newest_month_is_not_final(self):
+        with self.assertRaisesRegex(MonthNotFinal, '2026-11.*2026-12'):
+            ShillerDataService.month_market_data_from_frame(self.FRAME, date(2026, 11, 1))
 
     def test_month_without_price_is_an_error(self):
         with self.assertRaisesRegex(ValueError, '2026-12'):
@@ -90,15 +95,33 @@ class MonthMarketDataTest(unittest.TestCase):
             ShillerDataService.month_market_data_from_frame(self.FRAME, date(2027, 1, 1))
 
 
-class BackfillTest(unittest.TestCase):
+class DividendAsOfTest(unittest.TestCase):
+
+    FRAME = pd.DataFrame({'Date': [2024.09, 2025.09, 2025.1, 2026.09, 2026.1],
+                          'P': 1.0, 'D': [70.0, 77.0, 78.0, 81.99, np.nan], 'E': 1.0})
+
+    def test_latest_dividend_at_or_before_month(self):
+        data = ShillerDataService.dividend_from_frame(self.FRAME, as_of=date(2025, 9, 1))
+        self.assertEqual(data.as_of, date(2025, 9, 1))
+        self.assertAlmostEqual(data.growth_pct, (77.0 / 70.0 - 1) * 100)
+
+    def test_month_without_dividend_uses_latest_before_it(self):
+        data = ShillerDataService.dividend_from_frame(self.FRAME, as_of=date(2026, 10, 1))
+        self.assertEqual(data.as_of, date(2026, 9, 1))
+
+    def test_no_dividend_before_month_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, 'at or before 2024-01'):
+            ShillerDataService.dividend_from_frame(self.FRAME, as_of=date(2024, 1, 1))
+
+
+class MonthlyValuationsTest(unittest.TestCase):
 
     def setUp(self):
         self.addCleanup(_app().pop)
         self.db = mock.MagicMock()
         patches = [
             mock.patch.object(fmv_module, 'db', self.db),
-            mock.patch.object(ShillerDataService, 'initialize_shiller_data',
-                              return_value={'lastdate': '2026/09/01'}),
+            mock.patch.object(FairMarketValueService, 'first_valuation_month', date(2026, 10, 1)),
             mock.patch.object(ShillerDataService, 'coefficients', side_effect=lambda m: COEFFICIENTS[m]),
             mock.patch.object(ShillerDataService, 'latest_dividend',
                               return_value=DividendData(81.9895, 4.47, date(2026, 9, 1))),
@@ -117,26 +140,31 @@ class BackfillTest(unittest.TestCase):
         """rows: (month, model) pairs that already have a saved row."""
         with mock.patch.object(FairMarketValueService, '_has_row_in_month',
                                side_effect=lambda month, model: (month, model) in rows):
-            return FairMarketValueService.backfill_missing_months(today=today)
+            return FairMarketValueService.save_monthly_valuations(today=today)
 
     def _saved_rows(self):
         return [c.args[0] for c in self.db.session.add.call_args_list]
 
-    def test_fills_finished_months_for_every_model(self):
+    def test_one_row_per_model_dated_the_first(self):
         saved = self._run(today=date(2026, 11, 20))
-        # October is finished; November is the current month and stays live.
+        # October is finished; November is the current month and gets no row yet.
         self.assertEqual(saved, [(date(2026, 10, 1), 'linear'), (date(2026, 10, 1), 'log')])
         rows = self._saved_rows()
         self.assertEqual([r.model for r in rows], ['linear', 'log'])
         for row in rows:
-            self.assertEqual(row.event_time, datetime(2026, 10, 31, 16, 0))
+            self.assertEqual(row.event_time, datetime(2026, 10, 1))
             self.assertEqual(row.current_price, 7726.69)
             self.assertEqual(row.treasury_yield, 5.13)
             self.assertAlmostEqual(row.calculated_earnings, 298.08)
         self.assertNotAlmostEqual(rows[0].calculated_price, rows[1].calculated_price)
-        # Inputs are gathered once per month, not once per model.
+        # Inputs are gathered once per month, as of that month, not once per model.
         fmv_module.FactSetEarningsService.report_as_of.assert_called_once_with(date(2026, 10, 31))
         ShillerDataService.month_market_data.assert_called_once_with(date(2026, 10, 1))
+        ShillerDataService.latest_dividend.assert_called_once_with(as_of=date(2026, 10, 1))
+
+    def test_history_starts_at_first_valuation_month(self):
+        saved = self._run(today=date(2027, 1, 5))
+        self.assertEqual(sorted({m for m, _ in saved}), [date(2026, 10, 1), date(2026, 11, 1), date(2026, 12, 1)])
 
     def test_only_missing_models_are_filled(self):
         saved = self._run(today=date(2026, 11, 20), rows={(date(2026, 10, 1), 'linear')})
@@ -147,9 +175,15 @@ class BackfillTest(unittest.TestCase):
         saved = self._run(today=date(2027, 1, 5), rows=rows)
         self.assertEqual([m for m, _ in saved], [date(2026, 10, 1)] * 2 + [date(2026, 12, 1)] * 2)
 
-    def test_nothing_to_do_in_month_after_shiller_data(self):
+    def test_nothing_to_do_before_a_month_ends(self):
         self.assertEqual(self._run(today=date(2026, 10, 15)), [])
         self.db.session.add.assert_not_called()
+
+    def test_month_not_final_in_shiller_waits(self):
+        ShillerDataService.month_market_data.side_effect = [MonthMarketData(7726.69, 5.13),
+                                                            MonthNotFinal('partial')]
+        saved = self._run(today=date(2026, 12, 3))
+        self.assertEqual([m for m, _ in saved], [date(2026, 10, 1)] * 2)
 
     def test_month_without_inputs_does_not_stop_the_rest(self):
         ShillerDataService.month_market_data.side_effect = [ValueError('no data'),
