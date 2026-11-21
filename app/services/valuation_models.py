@@ -25,6 +25,7 @@ class UnknownModelError(ValueError):
 class ValuationModel(ABC):
     name: str
     label: str
+    description: str
 
     def fit(self, df):
         """Fit on every row of df (no random split, so refits are repeatable)."""
@@ -64,6 +65,8 @@ class LinearModel(ValuationModel):
     """price = intercept + d * dividend + e * earnings + t * yield"""
     name = 'linear'
     label = 'Linear'
+    description = ('Price as a straight-line function of dividend, earnings and the 10-year yield, '
+                   'fit on dollar amounts since 1900.')
 
     def _transform(self, values):
         return np.asarray(values, dtype=float)
@@ -83,6 +86,8 @@ class LogModel(ValuationModel):
     """
     name = 'log'
     label = 'Log'
+    description = ('Compares dividend and earnings by percentage rather than dollar amounts, '
+                   'fit since 1900. Never gives a negative fair value.')
 
     def _transform(self, values):
         values = np.asarray(values, dtype=float)
@@ -99,6 +104,15 @@ class LogModel(ValuationModel):
 
 MODELS = {m.name: m for m in (LinearModel(), LogModel())}
 DEFAULT_MODEL = 'linear'
+
+
+def describe_models():
+    """The registered models, for clients choosing one (e.g. a model picker)."""
+    return {
+        'default': DEFAULT_MODEL,
+        'models': [{'name': m.name, 'label': m.label, 'description': m.description,
+                    'default': m.name == DEFAULT_MODEL} for m in MODELS.values()],
+    }
 
 
 def get_model(name=None):

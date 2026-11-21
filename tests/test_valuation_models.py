@@ -9,7 +9,7 @@ import pandas as pd
 
 from app.services.ShillerDataService import ShillerDataService
 from app.services.valuation_models import (DEFAULT_MODEL, MODELS, LinearModel, LogModel,
-                                           UnknownModelError, get_model)
+                                           UnknownModelError, describe_models, get_model)
 
 
 def _shiller_frame(price_fn, n=240, seed=0):
@@ -35,6 +35,14 @@ class RegistryTest(unittest.TestCase):
 
     def test_lookup_ignores_case_and_spaces(self):
         self.assertIs(get_model(' LOG '), MODELS['log'])
+
+    def test_describe_lists_every_model_with_one_default(self):
+        described = describe_models()
+        self.assertEqual(described['default'], DEFAULT_MODEL)
+        self.assertEqual([m['name'] for m in described['models']], list(MODELS))
+        self.assertEqual([m['name'] for m in described['models'] if m['default']], [DEFAULT_MODEL])
+        for m in described['models']:
+            self.assertTrue(m['label'] and m['description'])
 
     def test_unknown_model_names_the_choices(self):
         with self.assertRaisesRegex(UnknownModelError, "linear, log"):

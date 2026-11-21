@@ -29,7 +29,7 @@ from app.services.ShillerDataService import ShillerDataService
 import collections
 
 from app.services.StockQuoteService import StockQuoteService
-from app.services.valuation_models import DEFAULT_MODEL, MODELS, UnknownModelError, get_model
+from app.services.valuation_models import DEFAULT_MODEL, MODELS, UnknownModelError, describe_models, get_model
 from app.schemas.coefficients_schema import CoefficientsSchema
 from app.shared.database import db
 from app.shared.caching import cache
@@ -151,6 +151,13 @@ def requested_model():
 @app.errorhandler(UnknownModelError)
 def unknown_model(error):
     return {'error': str(error), 'models': list(MODELS), 'default': DEFAULT_MODEL}, 400
+
+
+@app.route('/models')
+@cross_origin()
+def get_models():
+    """The valuation models a client can pass as ?model=, and which one is the default."""
+    return describe_models()
 
 
 @app.route('/valuation-data/<symbol>')
