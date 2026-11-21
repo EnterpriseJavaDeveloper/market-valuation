@@ -159,7 +159,7 @@ class MonthlyValuationsTest(unittest.TestCase):
         self.assertNotAlmostEqual(rows[0].calculated_price, rows[1].calculated_price)
         # Inputs are gathered once per month, as of that month, not once per model.
         fmv_module.FactSetEarningsService.report_as_of.assert_called_once_with(date(2026, 10, 31))
-        ShillerDataService.month_market_data.assert_called_once_with(date(2026, 10, 1))
+        ShillerDataService.month_market_data.assert_called_once_with(date(2026, 10, 1), require_final=True)
         ShillerDataService.latest_dividend.assert_called_once_with(as_of=date(2026, 10, 1))
 
     def test_history_starts_at_first_valuation_month(self):
@@ -201,6 +201,81 @@ class MonthlyValuationsTest(unittest.TestCase):
         saved = self._run(today=date(2026, 11, 20))
         self.assertEqual(saved, [(date(2026, 10, 1), 'log')])
         self.db.session.rollback.assert_called_once()
+
+
+class ProvisionalValuationsTest(unittest.TestCase):
+
+    def setUp(self):
+        app = Flask(__name__)
+        app.config['CACHE_TYPE'] = 'SimpleCache'
+        fmv_module.cache.init_app(app)
+        ctx = app.app_context()
+        ctx.push()
+        self.addCleanup(ctx.pop)
+        fmv_module.cache.clear()
+        self.db = mock.MagicMock()
+        self.last_saved = datetime(2026, 10, 1)
+        self.db.session.query.return_value.filter.return_value.scalar.side_effect = lambda: self.last_saved
+        live = FairMarketValueService.value(STOCK, EARNINGS, 6900.0, MODELS['linear'], LINEAR, date(2026, 11, 20))
+        patches = [
+            mock.patch.object(fmv_module, 'db', self.db),
+            mock.patch.object(ShillerDataService, 'coefficients', side_effect=lambda m: COEFFICIENTS[m]),
+            mock.patch.object(ShillerDataService, 'latest_dividend',
+                              return_value=DividendData(81.9895, 4.47, date(2026, 9, 1))),
+            mock.patch.object(ShillerDataService, 'month_market_data',
+                              return_value=MonthMarketData(7619.38, 4.88)),
+            mock.patch.object(fmv_module.FactSetEarningsService, 'report_as_of', return_value='report'),
+            mock.patch.object(fmv_module.FactSetEarningsService, 'compute_earnings', return_value=EARNINGS),
+            mock.patch.object(fmv_module.MarketValueService, 'download_market_values', return_value=STOCK),
+            mock.patch.object(fmv_module.StockQuoteService, 'download_quote',
+                              return_value=SimpleNamespace(close=6918.45, open=6894.31)),
+            mock.patch.object(FairMarketValueService, 'calculate_fair_market_value', return_value=live),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_current_month_is_valued_live(self):
+        rows = FairMarketValueService.provisional_valuations('linear', today=date(2026, 11, 20))
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertTrue(row.provisional)
+        self.assertEqual((row.event_time, row.model, row.current_price), (datetime(2026, 11, 1), 'linear', 6918.45))
+        self.assertAlmostEqual(row.calculated_earnings, 298.08)
+        FairMarketValueService.calculate_fair_market_value.assert_called_once_with('linear')
+        self.db.session.add.assert_not_called()
+
+    def test_finished_month_not_yet_saved_is_included(self):
+        rows = FairMarketValueService.provisional_valuations('log', today=date(2026, 12, 5))
+        self.assertEqual([r.event_time for r in rows], [datetime(2026, 11, 1), datetime(2026, 12, 1)])
+        self.assertTrue(all(r.provisional for r in rows))
+        self.assertEqual(rows[0].current_price, 7619.38)  # Shiller's (partial) November average
+        ShillerDataService.month_market_data.assert_called_once_with(date(2026, 11, 1), require_final=False)
+        fmv_module.FactSetEarningsService.report_as_of.assert_called_once_with(date(2026, 11, 30))
+
+    def test_finished_month_inputs_are_cached(self):
+        for _ in range(3):
+            FairMarketValueService.provisional_valuations('log', today=date(2026, 12, 5))
+        fmv_module.FactSetEarningsService.report_as_of.assert_called_once()
+
+    def test_no_saved_rows_gives_only_the_current_month(self):
+        self.last_saved = None
+        rows = FairMarketValueService.provisional_valuations('linear', today=date(2026, 11, 20))
+        self.assertEqual([r.event_time for r in rows], [datetime(2026, 11, 1)])
+
+    def test_live_failure_still_returns_finished_months(self):
+        FairMarketValueService.calculate_fair_market_value.side_effect = RuntimeError('quote unavailable')
+        rows = FairMarketValueService.provisional_valuations('linear', today=date(2026, 12, 5))
+        self.assertEqual([r.event_time for r in rows], [datetime(2026, 11, 1)])
+
+    def test_schema_marks_provisional_rows(self):
+        from app.schemas.earnings_schema import EarningsSchema
+        row = FairMarketValueService.provisional_valuations('linear', today=date(2026, 11, 20))[0]
+        saved = fmv_module._earnings_row(FairMarketValueService.value(
+            STOCK, EARNINGS, 7726.69, MODELS['linear'], LINEAR, date(2026, 10, 31)), 5.13, 7726.69,
+            datetime(2026, 10, 1), 'linear')
+        dumped = EarningsSchema(many=True).dump([saved, row])
+        self.assertEqual([d['provisional'] for d in dumped], [False, True])
 
 
 if __name__ == '__main__':

@@ -231,7 +231,7 @@ class ShillerDataService:
         return DividendData(dividend=by_month[latest], growth_pct=growth_pct, as_of=latest)
 
     @classmethod
-    def month_market_data(cls, month):
+    def month_market_data(cls, month, require_final=True):
         """Nominal S&P price and 10-year yield for a finished month (monthly averages).
 
         Shiller publishes these for recent months before that month's
@@ -239,11 +239,11 @@ class ShillerDataService:
         """
         df = pd.read_excel(cls.file, sheet_name='Data', skiprows=range(0, 7), skipfooter=1,
                            usecols='A:B,G')
-        return cls.month_market_data_from_frame(df, month)
+        return cls.month_market_data_from_frame(df, month, require_final)
 
     @classmethod
-    def month_market_data_from_frame(cls, df, month):
-        """The month's price and yield, once Shiller's average for it is final.
+    def month_market_data_from_frame(cls, df, month, require_final=True):
+        """The month's price and yield, by default only once Shiller's average for it is final.
 
         Shiller's newest row is the average of the month so far, so a month
         counts as final only once the file also has a row for the month after.
@@ -257,7 +257,7 @@ class ShillerDataService:
         if month not in rows:
             raise ValueError(f"no Shiller price and 10-year yield for {month:%Y-%m} in {cls.file}")
         following = month + relativedelta(months=1)
-        if following not in rows:
+        if require_final and following not in rows:
             raise MonthNotFinal(f"Shiller's {month:%Y-%m} average is not final yet "
                                 f"(no {following:%Y-%m} row in {cls.file})")
         return rows[month]

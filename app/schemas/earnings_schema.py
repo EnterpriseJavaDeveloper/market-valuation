@@ -17,6 +17,8 @@ class EarningsSchema(Schema):
     current_price = fields.Float()
     event_time = fields.String()
     model = fields.String()
+    # True for a row valued on request for a month not saved yet (not stored).
+    provisional = fields.Function(lambda row: getattr(row, 'provisional', False), dump_only=True)
 
     @post_load
     def make_earnings(self, data, **kwargs):

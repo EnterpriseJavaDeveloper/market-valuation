@@ -211,6 +211,11 @@ def get_historical_data(symbol=None):
                 last_row = list(group)[-1]
                 grouped_earnings.append(last_row)
 
+            # Then months not saved yet, through today, valued on request. They
+            # all come after the saved months (and after the Shiller history).
+            grouped_earnings += [row for row in FairMarketValueService.provisional_valuations(model.name)
+                                 if (row.event_time.year, row.event_time.month) > (last_date.year, last_date.month)]
+
             # Dump, then label each row with the first of its month (YYYY/mm/dd).
             # Formatting the dumped copy leaves the database objects untouched.
             earnings_dict = EarningsSchema(many=True).dump(grouped_earnings)
@@ -231,9 +236,10 @@ def get_earnings(symbol=None):
     model = requested_model()
     all_earnings = (Earnings.query
                     .filter(Earnings.model == model.name, Earnings.event_time.isnot(None))
-                    .distinct(func.date(Earnings.event_time)).all())
-    results = earnings_schema.dumps(all_earnings)
-    return results
+                    .distinct(func.date(Earnings.event_time))
+                    .order_by(func.date(Earnings.event_time)).all())
+    # Saved months, then the months not saved yet through today (provisional).
+    return earnings_schema.dumps(all_earnings + FairMarketValueService.provisional_valuations(model.name))
 
 
 @app.route('/login', methods=['POST'])
