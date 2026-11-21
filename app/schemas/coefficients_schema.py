@@ -14,6 +14,7 @@ class CoefficientsSchema(Schema):
     dividend = fields.Float()
     name = fields.String()
     create_date = fields.DateTime()
+    model = fields.String()
 
     @post_load
     def make_coefficient(self, data, **kwargs):

@@ -1,7 +1,7 @@
 import os
 import time
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from urllib.parse import urljoin
 
 import numpy as np
@@ -11,9 +11,6 @@ import requests
 from bs4 import BeautifulSoup
 
 from flask import current_app
-from sklearn.linear_model import LinearRegression
-from sklearn.model_selection import train_test_split
-from sklearn import metrics
 from sqlalchemy import and_, func
 import logging
 
@@ -21,6 +18,7 @@ from app.shared.caching import cache
 from app.shared.database import db
 from app.models.Coefficients import Coefficients
 from app.models.RegressionData import RegressionData
+from app.services.valuation_models import MODELS, get_model
 
 _HEADERS = {'User-Agent': 'Mozilla/5.0'}
 _OLE2_SIGNATURE = b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'
@@ -63,6 +61,9 @@ class ShillerDataService:
     # being hard-coded (a hard-coded link stopped updating in Sep 2024).
     shiller_page_url = "https://shillerdata.com/"
     file = "../shiller.xls"
+    model_file = "../ml_model_regression.pkl"
+    # Bump when the model file's layout changes; an older file is refit.
+    model_file_version = 2
     shiller_df = pd.DataFrame()
     incomplete_data = pd.DataFrame()
     last_date = ''
@@ -70,49 +71,82 @@ class ShillerDataService:
     @classmethod
     @cache.cached(timeout=86400, key_prefix='shiller_data')
     def initialize_shiller_data(cls):
+        """Every registered model, fitted, with its fair-value history.
+
+        Returns {'models': {name: {'coefficients', 'historicaldata'}}, 'lastdate': 'YYYY/MM/01'}.
+        """
         use_existing = cls.download_shiller_data()
+        if use_existing:
+            stored = cls._load_model_file()
+            if stored is not None:
+                print('Using existing model')
+                return stored
+            print('Stored model file is missing, outdated, or lacks a registered model; refitting')
+            cls._parse_data_file()
+        fitted = cls.fit_models()
+        cls._save_coefficients(fitted['models'])
+        return fitted
 
-        if not use_existing:
-            regression_data = cls.get_ml_regression_data()
-            # regression_data = cls.get_fitted_regression_data()
+    @classmethod
+    def coefficients(cls, model=None):
+        return cls.initialize_shiller_data()['models'][get_model(model).name]['coefficients']
 
-            treasury = float(regression_data['coefficients'].treasury)
-            dividend = float(regression_data['coefficients'].dividend)
-            earnings = float(regression_data['coefficients'].earnings)
-            intercept = float(regression_data['coefficients'].intercept)
+    @classmethod
+    def history(cls, model=None):
+        return cls.initialize_shiller_data()['models'][get_model(model).name]['historicaldata']
 
-            with current_app.app_context():
-                logger = logging.getLogger(__name__)
+    @classmethod
+    def fit_models(cls):
+        """Fit every registered model on the parsed Shiller data and save the result."""
+        df = cls.shiller_df
+        models = {}
+        for name, model in MODELS.items():
+            coefficients = model.fit(df)
+            history = df[['Date', 'Price']].copy()
+            history['FairValue'] = model.price(coefficients, df['Dividend'], df['Earnings'], df['Rate GS10'])
+            history = history.join(df[['Dividend', 'Earnings', 'P', 'D', 'E', 'Rate GS10']])
+            history = history.rename(str.lower, axis='columns')
+            history = history.rename(columns={'p': 'actualprice', 'd': 'actualdividend', 'e': 'actualearnings'})
+            history['valuation'] = history['price'] / history['fairvalue']
+            models[name] = {'coefficients': coefficients,
+                            'historicaldata': RegressionData(history)['price_fairvalue']}
 
-                query = db.session.query(Coefficients)
-                query = query.filter(
-                    and_(
-                        Coefficients.treasury == treasury,
-                        Coefficients.dividend == dividend,
-                        Coefficients.earnings ==earnings
-                    )
-                )
-                query = query.with_entities(func.count())
-                query_str = str(query)
-                logger.info(f"Executing query: {query_str}")
-                coefficient_count = query.scalar()
-                if coefficient_count == 0:
-                    regression_values = Coefficients("S&P 500", intercept,
-                                                     treasury,
-                                                     earnings,
-                                                     dividend,
-                                                     regression_data['coefficients'].create_date)
-                    db.session.add(regression_values)
-                    db.session.commit()
-        else:
-            print('Using existing model')
-            file = open('../ml_model_regression.pkl', 'rb')
-            coefficient_data = pickle.load(file)
-            historical_data = pickle.load(file)
-            last_date = pickle.load(file)
-            print (last_date)
-            return {'coefficients': coefficient_data, 'historicaldata': historical_data, 'lastdate': last_date}
-        return regression_data
+        fitted = {'models': models, 'lastdate': cls.last_date}
+        with open(cls.model_file, 'wb') as f:
+            pickle.dump({'version': cls.model_file_version, **fitted,
+                         'missing': RegressionData(cls.incomplete_data)}, f)
+        return fitted
+
+    @classmethod
+    def _load_model_file(cls):
+        """The stored fit, or None if it is missing, older, or lacks a registered model."""
+        try:
+            with open(cls.model_file, 'rb') as f:
+                stored = pickle.load(f)
+        except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError):
+            return None
+        if not isinstance(stored, dict) or stored.get('version') != cls.model_file_version:
+            return None
+        if set(stored.get('models', {})) != set(MODELS):
+            return None
+        return {'models': stored['models'], 'lastdate': stored['lastdate']}
+
+    @classmethod
+    def _save_coefficients(cls, models):
+        """Record each model's coefficients in the database, once per distinct fit."""
+        with current_app.app_context():
+            for name, fitted in models.items():
+                c = fitted['coefficients']
+                exists = db.session.query(func.count()).select_from(Coefficients).filter(and_(
+                    Coefficients.model == name,
+                    Coefficients.treasury == c.treasury,
+                    Coefficients.dividend == c.dividend,
+                    Coefficients.earnings == c.earnings,
+                )).scalar()
+                if not exists:
+                    db.session.add(Coefficients(c.name, c.intercept, c.treasury, c.earnings, c.dividend,
+                                                c.create_date, model=name))
+            db.session.commit()
 
     @classmethod
     def download_shiller_data(cls):
@@ -136,23 +170,25 @@ class ShillerDataService:
                 use_existing = True
 
         if not use_existing:
-            df = pd.read_excel(cls.file, sheet_name='Data', skiprows=range(0, 7), skipfooter=1, usecols='A:D,G:I,K')
-            df.replace({'D',''}, np.nan, inplace=True)
-            df.replace({'Dividend',''}, np.nan, inplace=True)
-            df.replace({'Earnings', ''}, np.nan, inplace=True)
-            df.replace({'E', ''}, np.nan, inplace=True)
-            cls.incomplete_data = df[df[['Dividend', 'Earnings', 'D', 'E']].isna().any(axis=1)]
-            df.dropna(subset=['Dividend', 'Earnings', 'D', 'E'], inplace=True)
-            df['Date'] = df['Date'].astype(str).replace(r'\.', '/', regex=True).apply(lambda x: x + '0' if len(x) == 6 else x).apply(lambda x: x + '/01')
-            last_date = df['Date'].iloc[-1]
-            print(last_date)
-            # drop all rows before Jan 1, 1960
-            # i = 1068
-            i = df.index[df['Date'] == '1900/01/01'].tolist()[0]
-            # i = 4
-            cls.shiller_df = df.drop(df.index[:i])
-            cls.last_date = last_date
+            cls._parse_data_file()
         return use_existing
+
+    @classmethod
+    def _parse_data_file(cls):
+        df = pd.read_excel(cls.file, sheet_name='Data', skiprows=range(0, 7), skipfooter=1, usecols='A:D,G:I,K')
+        df.replace({'D',''}, np.nan, inplace=True)
+        df.replace({'Dividend',''}, np.nan, inplace=True)
+        df.replace({'Earnings', ''}, np.nan, inplace=True)
+        df.replace({'E', ''}, np.nan, inplace=True)
+        cls.incomplete_data = df[df[['Dividend', 'Earnings', 'D', 'E']].isna().any(axis=1)]
+        df.dropna(subset=['Dividend', 'Earnings', 'D', 'E'], inplace=True)
+        df['Date'] = df['Date'].astype(str).replace(r'\.', '/', regex=True).apply(lambda x: x + '0' if len(x) == 6 else x).apply(lambda x: x + '/01')
+        last_date = df['Date'].iloc[-1]
+        print(last_date)
+        # Fit from Jan 1900 onward.
+        i = df.index[df['Date'] == '1900/01/01'].tolist()[0]
+        cls.shiller_df = df.drop(df.index[:i])
+        cls.last_date = last_date
 
     @classmethod
     def latest_dividend(cls):
@@ -236,59 +272,3 @@ class ShillerDataService:
             if 'ie_data.xls' in href:
                 return urljoin(cls.shiller_page_url, href)
         raise RuntimeError(f"no ie_data.xls link found on {cls.shiller_page_url}")
-
-    @classmethod
-    def get_fitted_regression_data(cls):
-        mlr = LinearRegression()
-        mlr.fit(cls.shiller_df[['Dividend', 'Earnings', 'Rate GS10']], cls.shiller_df['Price'])
-        cls.shiller_df['FairValue'] = cls.shiller_df.loc[:, 'Dividend'] * mlr.coef_[0] + \
-            cls.shiller_df.loc[:, 'Earnings'] * mlr.coef_[1] + cls.shiller_df.loc[:, 'Rate GS10'] * mlr.coef_[2] + \
-            mlr.intercept_
-        treasury_coef = mlr.coef_[2]
-        dividend_coef = mlr.coef_[0]
-        earnings_coef = mlr.coef_[1]
-        price_fairvalue = cls.shiller_df[['Date', 'Price', 'FairValue', 'Dividend', 'Earnings', 'P', 'D', 'E', 'Rate GS10']]
-        price_fairvalue = price_fairvalue.rename(str.lower, axis='columns')
-        price_fairvalue = price_fairvalue.rename(columns={'p': 'actualprice', 'd': 'actualdividend', 'e': 'actualearnings'})
-        regression_data = RegressionData(price_fairvalue)
-        coefficient_data = Coefficients('SP_500', mlr.intercept_, treasury_coef, earnings_coef, dividend_coef, datetime.now())
-        file = open('ml_model_fitted.pkl', 'wb')
-        pickle.dump(coefficient_data, file)
-        pickle.dump(regression_data['price_fairvalue'], file)
-        pickle.dump(cls.last_date, file)
-        file.close()
-        return {'coefficients': coefficient_data, 'historicaldata': regression_data['price_fairvalue'], 'lastdate': cls.last_date}
-
-    @classmethod
-    def get_ml_regression_data(cls):
-        mlr = LinearRegression()
-        x_training_data, x_test_data, y_training_data, y_test_data = train_test_split(cls.shiller_df[['Dividend', 'Earnings', 'Rate GS10']], cls.shiller_df['Price'], test_size=0.3)
-        mlr.fit(x_training_data, y_training_data)
-        predictions = mlr.predict(x_test_data)
-        mean_absolute_error = metrics.mean_absolute_error(y_test_data, predictions)
-        mean_squared_error = metrics.mean_squared_error(y_test_data, predictions)
-        root_mean_squared_error = np.sqrt(mean_squared_error)
-        score = mlr.score(x_training_data, y_training_data)
-        cls.shiller_df['FairValue'] = cls.shiller_df.loc[:, 'Dividend'] * mlr.coef_[0] + \
-            cls.shiller_df.loc[:, 'Earnings'] * mlr.coef_[1] + cls.shiller_df.loc[:, 'Rate GS10'] * mlr.coef_[2] + \
-            mlr.intercept_
-        treasury_coef = mlr.coef_[2]
-        dividend_coef = mlr.coef_[0]
-        earnings_coef = mlr.coef_[1]
-        price_fairvalue = cls.shiller_df[['Date', 'Price', 'FairValue', 'Dividend', 'Earnings', 'P', 'D', 'E', 'Rate GS10']]
-        price_fairvalue = price_fairvalue.rename(str.lower, axis='columns')
-        price_fairvalue = price_fairvalue.rename(columns={'p': 'actualprice', 'd': 'actualdividend', 'e': 'actualearnings'})
-        price_fairvalue['valuation'] = (price_fairvalue['price'] / price_fairvalue['fairvalue'] )
-        regression_data = RegressionData(price_fairvalue)
-        missing_data = RegressionData(cls.incomplete_data)
-        coefficient_data = Coefficients('SP_500', mlr.intercept_, treasury_coef, earnings_coef, dividend_coef, datetime.now())
-        file = open('../ml_model_regression.pkl', 'wb')
-        pickle.dump(coefficient_data, file)
-        pickle.dump(regression_data['price_fairvalue'], file)
-        pickle.dump(cls.last_date, file)
-        pickle.dump(missing_data, file)
-        file.close()
-        return {'coefficients': coefficient_data, 'historicaldata': regression_data['price_fairvalue'], 'lastdate': cls.last_date}
-
-
-

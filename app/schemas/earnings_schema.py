@@ -16,6 +16,7 @@ class EarningsSchema(Schema):
     dividend = fields.Float()
     current_price = fields.Float()
     event_time = fields.String()
+    model = fields.String()
 
     @post_load
     def make_earnings(self, data, **kwargs):

@@ -29,6 +29,7 @@ from app.services.ShillerDataService import ShillerDataService
 import collections
 
 from app.services.StockQuoteService import StockQuoteService
+from app.services.valuation_models import DEFAULT_MODEL, MODELS, UnknownModelError, get_model
 from app.schemas.coefficients_schema import CoefficientsSchema
 from app.shared.database import db
 from app.shared.caching import cache
@@ -142,14 +143,25 @@ with app.app_context():
 app.add_url_rule('/sp-data', view_func=StockDataView.as_view('stock_data'))
 
 
+def requested_model():
+    """The valuation model named by the ?model= query parameter, or the default."""
+    return get_model(request.args.get('model'))
+
+
+@app.errorhandler(UnknownModelError)
+def unknown_model(error):
+    return {'error': str(error), 'models': list(MODELS), 'default': DEFAULT_MODEL}, 400
+
+
 @app.route('/valuation-data/<symbol>')
 @cross_origin()
 def get_valuation_data(symbol=None):
+    model = requested_model()
     dictionary = collections.OrderedDict()
-    dictionary['stock_valuation'] = FairMarketValueService.calculate_fair_market_value()
+    dictionary['model'] = model.name
+    dictionary['stock_valuation'] = FairMarketValueService.calculate_fair_market_value(model.name)
     dictionary['market_data'] = MarketValueService.download_market_values().to_dict()
-    coefficients = coefficients_schema.dump(ShillerDataService.initialize_shiller_data().get('coefficients'))
-    dictionary['equation_coefficients'] = coefficients  # Convert to dictionary
+    dictionary['equation_coefficients'] = coefficients_schema.dump(ShillerDataService.coefficients(model.name))
     dictionary['timestamp'] = datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
     return json.dumps(dictionary, indent=4)
 
@@ -170,9 +182,9 @@ def get_stock_quote(symbol=None):
 def get_historical_data(symbol=None):
     dictionary = collections.OrderedDict()
     if symbol == GSPC:
-        # Retrieve historical data
-        historical_data = ShillerDataService.initialize_shiller_data().get('historicaldata')
-        dictionary['price_fairvalue'] = historical_data
+        model = requested_model()
+        dictionary['model'] = model.name
+        dictionary['price_fairvalue'] = ShillerDataService.history(model.name)
 
         # Retrieve last_date
         last_date_str = ShillerDataService.initialize_shiller_data().get('lastdate')
@@ -180,8 +192,9 @@ def get_historical_data(symbol=None):
         if last_date_str:
             # Convert last_date to datetime object
             last_date = datetime.strptime(last_date_str, '%Y/%m/%d')
-            # Query Earnings table for rows with event_time greater than last_date
-            earnings = Earnings.query.filter(Earnings.event_time > last_date).all()
+            # Query Earnings table for this model's rows after last_date
+            earnings = Earnings.query.filter(Earnings.model == model.name,
+                                             Earnings.event_time > last_date).all()
 
             # Filter earnings to ensure event_time month is greater than last_date month
             earnings = [e for e in earnings if (e.event_time.year > last_date.year) or (
@@ -196,13 +209,11 @@ def get_historical_data(symbol=None):
                 last_row = list(group)[-1]
                 grouped_earnings.append(last_row)
 
-            # Convert event_time to YYYY/mm/dd format
-            for earning in grouped_earnings:
-                earning.event_time = earning.event_time.replace(day=1).strftime('%Y/%m/%d')
-
-            # Convert to dictionary format
-            earnings_schema = EarningsSchema(many=True)
-            earnings_dict = earnings_schema.dump(grouped_earnings)
+            # Dump, then label each row with the first of its month (YYYY/mm/dd).
+            # Formatting the dumped copy leaves the database objects untouched.
+            earnings_dict = EarningsSchema(many=True).dump(grouped_earnings)
+            for row, earning in zip(earnings_dict, grouped_earnings):
+                row['event_time'] = earning.event_time.replace(day=1).strftime('%Y/%m/%d')
 
             # Add to dictionary
             dictionary['calculated_price_fairvalue'] = earnings_dict
@@ -215,7 +226,10 @@ def get_historical_data(symbol=None):
 @app.route('/earnings/<symbol>')
 @cross_origin()
 def get_earnings(symbol=None):
-    all_earnings = Earnings.query.filter(Earnings.event_time.isnot(None)).distinct(func.date(Earnings.event_time)).all()
+    model = requested_model()
+    all_earnings = (Earnings.query
+                    .filter(Earnings.model == model.name, Earnings.event_time.isnot(None))
+                    .distinct(func.date(Earnings.event_time)).all())
     results = earnings_schema.dumps(all_earnings)
     return results
 
