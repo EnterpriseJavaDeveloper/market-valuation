@@ -1,22 +1,20 @@
-import re
 import urllib.request as ul
 from io import StringIO
 
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup as soup
-from datetime import date, datetime
+from datetime import date
 
 from app.shared.caching import cache
 from app.models.MarketData import MarketData
+from app.services.ShillerDataService import ShillerDataService
 
 
 class MarketValueService:
 
     treasury_url = 'https://www.cnbc.com/quotes/US10Y'
     dividend_yield_url = 'https://www.multpl.com/s-p-500-dividend-yield'
-    dividend_url = 'https://www.multpl.com/s-p-500-dividend'
-    dividend_growth_url = 'https://www.multpl.com/s-p-500-dividend-growth'
     pe_ratio_url = 'https://www.multpl.com/s-p-500-pe-ratio'
     earnings_url = 'https://ycharts.com/indicators/sp_500_earnings_per_share_forward_estimate'
 
@@ -35,18 +33,16 @@ class MarketValueService:
         page_soup = cls.get_page_soup(cls.pe_ratio_url)
         pe_ratio = float(cls.get_web_data(page_soup))
 
-        # Read dividend from web
-        page_soup = cls.get_page_soup(cls.dividend_url)
-        dividend, dividend_timestamp = cls.get_web_data(page_soup, get_timestamp=True)
-        dividend = float(dividend)
+        # Dividend and its growth come from the Shiller data the regression is
+        # fit on: it is monthly, while multpl's growth figure is annual and
+        # can be up to a year old.
+        dividend_data = ShillerDataService.latest_dividend()
+        print(f"dividend: {dividend_data.dividend:.2f}, growth: {dividend_data.growth_pct:.2f}% "
+              f"as of {dividend_data.as_of}")
 
-        # Read dividend growth from web
-        page_soup = cls.get_page_soup(cls.dividend_growth_url)
-        dividend_growth, dividend_growth_timestamp = cls.get_web_data(page_soup, get_timestamp=True)
-        dividend_growth = float(dividend_growth[:-1])
-        print(f"dividend growth timestamp: {dividend_growth_timestamp} dividend timestamp: {dividend_timestamp}")
-
-        return MarketData(pe_ratio, div_yield, treasury_yield, dividend, dividend_timestamp, dividend_growth, dividend_growth_timestamp)
+        return MarketData(pe_ratio, div_yield, treasury_yield,
+                          dividend_data.dividend, dividend_data.as_of,
+                          dividend_data.growth_pct, dividend_data.as_of)
 
     @classmethod
     def get_page_soup(cls, url):
@@ -57,22 +53,8 @@ class MarketValueService:
         return soup(htmldata, "html.parser")
 
     @classmethod
-    def get_web_data(cls, pagesoup, get_timestamp=False):
+    def get_web_data(cls, pagesoup):
         item_locator = pagesoup.find('div', id="current")
-        if get_timestamp:
-            # Extract the timestamp
-            timestamp_locator = pagesoup.find('div', id="timestamp")
-            ts = timestamp_locator.contents[0].text.strip()
-            # Extract the date using regex
-            match = re.search(r"([A-Za-z]+\s\d{4})", ts)
-            if match:
-                extracted_date = match.group(1)
-                # Convert to a date object
-                date_object = datetime.strptime(extracted_date, "%b %Y").date()
-                print(date_object)
-            else:
-                print("No valid date found.")
-            return item_locator.contents[2].text.strip(), date_object
         return item_locator.contents[2].text.strip()
 
     @classmethod
