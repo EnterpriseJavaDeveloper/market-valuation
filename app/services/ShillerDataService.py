@@ -33,6 +33,12 @@ class DividendData:
     as_of: date
 
 
+@dataclass(frozen=True)
+class MonthMarketData:
+    price: float
+    treasury_yield: float
+
+
 def _shiller_month(raw_date):
     """Shiller dates are year.month floats, so October is 2026.1 (not 2026.10).
 
@@ -179,6 +185,27 @@ class ShillerDataService:
             raise ValueError(f"no dividend for {year_ago:%Y-%m} to compute growth against {latest:%Y-%m}")
         growth_pct = (by_month[latest] / by_month[year_ago] - 1) * 100
         return DividendData(dividend=by_month[latest], growth_pct=growth_pct, as_of=latest)
+
+    @classmethod
+    def month_market_data(cls, month):
+        """Nominal S&P price and 10-year yield for a month (monthly averages).
+
+        Shiller publishes these for recent months before that month's
+        dividend and earnings are in, so they cover months after last_date.
+        """
+        df = pd.read_excel(cls.file, sheet_name='Data', skiprows=range(0, 7), skipfooter=1,
+                           usecols='A:B,G')
+        return cls.month_market_data_from_frame(df, month)
+
+    @classmethod
+    def month_market_data_from_frame(cls, df, month):
+        for raw_date, price, rate in zip(df['Date'], pd.to_numeric(df['P'], errors='coerce'),
+                                         pd.to_numeric(df['Rate GS10'], errors='coerce')):
+            if _shiller_month(raw_date) == month:
+                if pd.isna(price) or pd.isna(rate):
+                    break
+                return MonthMarketData(price=float(price), treasury_yield=float(rate))
+        raise ValueError(f"no Shiller price and 10-year yield for {month:%Y-%m} in {cls.file}")
 
     @classmethod
     def fetch_data_file(cls, session=None):

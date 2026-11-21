@@ -69,6 +69,11 @@ class FactSetEarningsService:
         return cls.compute_earnings(report)
 
     @classmethod
+    def report_as_of(cls, as_of):
+        """The report that was newest on as_of, parsed."""
+        return cls.parse_report(cls.extract_text(cls.fetch_latest_report(today=as_of)))
+
+    @classmethod
     def fetch_latest_report(cls, today=None, session=None):
         """Download the newest report published on or before today."""
         today = today or date.today()

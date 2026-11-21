@@ -80,6 +80,7 @@ MARKET_DATA_INTERVAL_TASK_ID = 'market-data-interval-task-id'
 VALUATION_INTERVAL_TASK_ID = 'valuation-interval-task-id'
 FUTURE_VALUE_INTERVAL_TASK_ID = 'future-value-interval-task-id'
 SAVE_FAIR_MARKET_DATA_TASK_ID = 'save-fair-market-data-task-id'
+BACKFILL_MONTHLY_VALUATIONS_TASK_ID = 'backfill-monthly-valuations-task-id'
 market_value_service = MarketValueService()
 fair_market_value_service = FairMarketValueService()
 stock_quote_service = StockQuoteService()
@@ -110,6 +111,11 @@ def save_fair_market_value():
         fair_market_value_service.save_fair_market_value()
 
 
+def backfill_monthly_valuations():
+    with app.app_context():
+        fair_market_value_service.backfill_missing_months()
+
+
 with app.app_context():
     scheduler.add_job(id='stock_quote_startup', func=cache_quote, trigger='date', next_run_time=datetime.now())
     scheduler.add_job(id='market-data-startup-task-id', func=cache_market_values, trigger='date',
@@ -125,6 +131,10 @@ with app.app_context():
     scheduler.add_job(id=FUTURE_VALUE_INTERVAL_TASK_ID, func=download_future_earnings, trigger='interval', hours=24)
     scheduler.add_job(id=VALUATION_INTERVAL_TASK_ID, func=cache_calculated_stock_data, trigger='interval', hours=24)
     scheduler.add_job(id=SAVE_FAIR_MARKET_DATA_TASK_ID, func=save_fair_market_value, trigger='interval', hours=24)
+    scheduler.add_job(id='backfill-monthly-valuations-startup-task-id', func=backfill_monthly_valuations,
+                      trigger='date', next_run_time=datetime.now() + timedelta(seconds=30))
+    scheduler.add_job(id=BACKFILL_MONTHLY_VALUATIONS_TASK_ID, func=backfill_monthly_valuations,
+                      trigger='interval', hours=24)
     ShillerDataService.initialize_shiller_data()
 
 
