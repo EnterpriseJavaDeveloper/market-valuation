@@ -30,6 +30,7 @@ import collections
 
 from app.services.StockQuoteService import StockQuoteService
 from app.services.MarketHoursService import MarketHoursService
+from app.services.earnings_growth import month_key, three_month_annualized, year_over_year
 from app.services.valuation_models import DEFAULT_MODEL, MODELS, UnknownModelError, describe_models, get_model
 from app.schemas.coefficients_schema import CoefficientsSchema
 from app.shared.database import db
@@ -186,7 +187,7 @@ def get_historical_data(symbol=None):
     if symbol == GSPC:
         model = requested_model()
         dictionary['model'] = model.name
-        dictionary['price_fairvalue'] = ShillerDataService.history(model.name)
+        dictionary['price_fairvalue'] = with_shiller_earnings_growth(ShillerDataService.history(model.name))
 
         # Retrieve last_date
         last_date_str = ShillerDataService.initialize_shiller_data().get('lastdate')
@@ -239,7 +240,29 @@ def get_earnings(symbol=None):
                     .distinct(func.date(Earnings.event_time))
                     .order_by(func.date(Earnings.event_time)).all())
     # Saved months, then the months not saved yet through today (provisional).
-    return earnings_schema.dumps(all_earnings + FairMarketValueService.provisional_valuations(model.name))
+    rows = earnings_schema.dump(all_earnings + FairMarketValueService.provisional_valuations(model.name))
+    return json.dumps(with_trailing_earnings_growth(rows))
+
+
+def with_trailing_earnings_growth(rows):
+    """Earnings rows with the growth and acceleration of their trailing EPS added."""
+    series = {month_key(r['event_time']): r['calculated_earnings'] for r in rows}
+    yoy, ann3 = year_over_year(series), three_month_annualized(series)
+    for row in rows:
+        month = month_key(row['event_time'])
+        row.update(yoy[month])
+        row.update(ann3[month])
+    return rows
+
+
+def with_shiller_earnings_growth(history):
+    """Copies of the Shiller history rows with year-over-year growth and
+    acceleration of Shiller's reported (nominal) earnings added."""
+    series = {month_key(r['date']): r['actualearnings'] for r in history}
+    yoy = year_over_year(series)
+    return [{**row, 'earnings_yoy_growth': yoy[month_key(row['date'])]['yoy_growth'],
+             'earnings_yoy_acceleration': yoy[month_key(row['date'])]['yoy_acceleration']}
+            for row in history]
 
 
 @app.route('/login', methods=['POST'])
