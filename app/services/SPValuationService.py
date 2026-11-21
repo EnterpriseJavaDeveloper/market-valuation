@@ -29,6 +29,7 @@ from app.services.ShillerDataService import ShillerDataService
 import collections
 
 from app.services.StockQuoteService import StockQuoteService
+from app.services.MarketHoursService import MarketHoursService
 from app.services.valuation_models import DEFAULT_MODEL, MODELS, UnknownModelError, describe_models, get_model
 from app.schemas.coefficients_schema import CoefficientsSchema
 from app.shared.database import db
@@ -173,6 +174,8 @@ def get_stock_quote(symbol=None):
         dictionary['market_quote'] = stock_quote_service.download_quote('^GSPC', '1d', '1m')
     else:
         dictionary['market_quote'] = stock_quote_service.download_quote(symbol, '1d', '1m')
+    # Lets clients poll often only while the market is open.
+    dictionary['market_status'] = MarketHoursService.status().to_dict()
     return json.dumps(dictionary, indent=4)
 
 
