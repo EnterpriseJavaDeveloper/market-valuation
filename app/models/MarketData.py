@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date
 
 
 class MarketData(dict):
@@ -28,9 +28,9 @@ class MarketData(dict):
             "div_yield": self.div_yield,
             "treasury_yield": self.treasury_yield,
             "dividend": self.dividend,
-            "dividend_timestamp": self.dividend_timestamp.isoformat() if isinstance(self.dividend_timestamp, datetime) else None,
+            "dividend_timestamp": self.dividend_timestamp.isoformat() if isinstance(self.dividend_timestamp, date) else None,
             "dividend_growth": self.dividend_growth,
-            "dividend_growth_timestamp": self.dividend_growth_timestamp.isoformat() if isinstance(self.dividend_growth_timestamp, datetime) else None,
+            "dividend_growth_timestamp": self.dividend_growth_timestamp.isoformat() if isinstance(self.dividend_growth_timestamp, date) else None,
         }
 
     def to_json(self):

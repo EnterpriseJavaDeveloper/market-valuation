@@ -1,6 +1,7 @@
 import os
 import time
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime
 from urllib.parse import urljoin
 
 import numpy as np
@@ -23,6 +24,31 @@ from app.models.RegressionData import RegressionData
 
 _HEADERS = {'User-Agent': 'Mozilla/5.0'}
 _OLE2_SIGNATURE = b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'
+
+
+@dataclass(frozen=True)
+class DividendData:
+    dividend: float
+    growth_pct: float
+    as_of: date
+
+
+def _shiller_month(raw_date):
+    """Shiller dates are year.month floats, so October is 2026.1 (not 2026.10).
+
+    Returns the first of that month, or None for non-date cells.
+    """
+    try:
+        value = float(raw_date)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(value):
+        return None
+    year = int(value)
+    month = round((value - year) * 100)
+    if not 1 <= month <= 12:
+        return None
+    return date(year, month, 1)
 
 
 class ShillerDataService:
@@ -121,6 +147,38 @@ class ShillerDataService:
             cls.shiller_df = df.drop(df.index[:i])
             cls.last_date = last_date
         return use_existing
+
+    @classmethod
+    def latest_dividend(cls):
+        """Latest S&P 500 dividend in the Shiller data and its year-over-year growth."""
+        if not os.path.exists(cls.file):
+            cls.fetch_data_file()
+        df = pd.read_excel(cls.file, sheet_name='Data', skiprows=range(0, 7), skipfooter=1, usecols='A:D')
+        return cls.dividend_from_frame(df)
+
+    @classmethod
+    def dividend_from_frame(cls, df):
+        """Latest monthly dividend (column D, annualized, nominal) and its growth
+        over the same month a year earlier.
+
+        Shiller fills D monthly by interpolating between quarterly reports, and
+        leaves it blank for the most recent months, which are skipped.
+        """
+        dividends = pd.to_numeric(df['D'], errors='coerce')
+        by_month = {}
+        for raw_date, dividend in zip(df['Date'], dividends):
+            month = _shiller_month(raw_date)
+            if month is not None and pd.notna(dividend):
+                by_month[month] = float(dividend)
+        if not by_month:
+            raise ValueError(f"no dividend data in {cls.file}")
+
+        latest = max(by_month)
+        year_ago = date(latest.year - 1, latest.month, 1)
+        if year_ago not in by_month:
+            raise ValueError(f"no dividend for {year_ago:%Y-%m} to compute growth against {latest:%Y-%m}")
+        growth_pct = (by_month[latest] / by_month[year_ago] - 1) * 100
+        return DividendData(dividend=by_month[latest], growth_pct=growth_pct, as_of=latest)
 
     @classmethod
     def fetch_data_file(cls, session=None):
