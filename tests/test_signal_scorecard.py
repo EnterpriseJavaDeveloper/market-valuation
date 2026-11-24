@@ -45,13 +45,6 @@ class NoLookAheadTest(unittest.TestCase):
             changed.loc[later, col] *= 3
         return changed
 
-    def test_cape_uses_only_lagged_earnings(self):
-        df = _frame()
-        t = df.index[200]
-        changed = df.copy()
-        changed.loc[changed.index > t - sc.EARNINGS_LAG, 'real_earnings'] *= 3
-        self.assertAlmostEqual(sc.cape(df)[t] / df['real_price'][t], sc.cape(changed)[t] / changed['real_price'][t])
-
     def test_real_time_model_gap(self):
         df = _frame(200)
         t = df.index[150]

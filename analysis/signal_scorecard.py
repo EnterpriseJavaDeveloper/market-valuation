@@ -75,10 +75,6 @@ SIGNALS = [
            "log(price / fair value), linear model refit each month on data known then"),
     Signal('log_gap', 'Log fair-value gap', -1, True,
            "log(price / fair value), log model refit each month on data known then"),
-    Signal('cape', 'CAPE (log)', -1, True,
-           "log(real price / 10-year average real earnings)"),
-    Signal('ecy', 'Excess CAPE yield', +1, True,
-           "1/CAPE minus the real 10-year yield (10-year yield less trailing 10-year inflation), %"),
     Signal('linear_gap_app', 'Linear gap as shown in app', -1, False,
            "linear model fit once on all data 1900-today, as the app displays it (uses future data)"),
     Signal('log_gap_app', 'Log gap as shown in app', -1, False,
@@ -118,18 +114,8 @@ def forward_returns(df, horizon):
 
 # ---------------------------------------------------------------- signals
 
-def cape(df, lag=EARNINGS_LAG):
-    earnings_10y = df['real_earnings'].shift(lag).rolling(120, min_periods=120).mean()
-    return df['real_price'] / earnings_10y
-
-
 def build_signals(df, lag=EARNINGS_LAG):
-    c = cape(df, lag)
-    inflation_10y = (df['cpi'] / df['cpi'].shift(120)) ** (1 / 10) - 1
-    real_yield = df['gs10'] / 100 - inflation_10y
     signals = {
-        'cape': np.log(c),
-        'ecy': (1 / c - real_yield) * 100,
         'linear_gap': model_gap_real_time(df, MODELS['linear'], lag),
         'log_gap': model_gap_real_time(df, MODELS['log'], lag),
         'linear_gap_app': model_gap_full_sample(df, MODELS['linear']),
