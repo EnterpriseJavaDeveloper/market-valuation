@@ -1,15 +1,16 @@
-"""Would the app's fair-value gap have improved an 80-100% stock allocation?
+"""Would the app's fair-value gap have improved a stock/cash allocation?
 
-The strategy: hold between MIN_EQUITY and MAX_EQUITY in stocks and the rest
-in cash (T-bills), with more stocks when the fair-value gap says the market
-is cheap and fewer when it says it is expensive.
+The strategy: hold between a minimum (80% by default; --min-stocks) and
+100% in stocks and the rest in cash (T-bills), with more stocks when the
+fair-value gap says the market is cheap and fewer when it says it is
+expensive.
 
 Each month the gap is ranked against its own history up to that month (a
 percentile, so no future data), and the stock weight for the following
 month is set by a rule:
-- smooth: weight = MAX_EQUITY - (MAX_EQUITY - MIN_EQUITY) * percentile
-- thirds: MAX_EQUITY in the cheapest third, the midpoint in the middle
-  third, MIN_EQUITY in the most expensive third
+- smooth: weight = high - (high - low) * percentile
+- thirds: high in the cheapest third, the midpoint in the middle third,
+  low in the most expensive third
 
 The gap is the scorecard's real-time version: the app's linear or log model
 refit each month on data known then, earnings and dividends lagged 3 months.
@@ -43,8 +44,7 @@ import statsmodels.api as sm
 
 from analysis.signal_scorecard import MODELS, _clean, load_shiller, model_gap_real_time
 
-MIN_EQUITY, MAX_EQUITY = 0.80, 1.00
-FIXED_MIX = (MIN_EQUITY + MAX_EQUITY) / 2
+MIN_EQUITY, MAX_EQUITY = 0.80, 1.00   # defaults; run() and --min-stocks take others
 MIN_PERCENTILE_HISTORY = 120     # months of gap history before the rule acts
 SPLIT = pd.Period('1976-01', 'M')
 BOOTSTRAP_BLOCK = 60             # months; keeps market cycles together
@@ -54,7 +54,7 @@ FRENCH_URL = 'https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/F-F_Re
 
 SIGNALS = {'linear_gap': ('Linear fair-value gap', MODELS['linear']),
            'log_gap': ('Log fair-value gap', MODELS['log'])}
-RULES = {'smooth': 'Smooth (100% - 20% x percentile)', 'thirds': 'Thirds (100 / 90 / 80%)'}
+RULES = ('smooth', 'thirds')
 
 
 # ---------------------------------------------------------------- data
@@ -104,12 +104,12 @@ def expanding_percentile(signal, min_history=MIN_PERCENTILE_HISTORY):
     return pd.Series(ranks).reindex(signal.index)
 
 
-def stock_weight(percentile, rule):
+def stock_weight(percentile, rule, low=MIN_EQUITY, high=MAX_EQUITY):
     if rule == 'smooth':
-        return MAX_EQUITY - (MAX_EQUITY - MIN_EQUITY) * percentile
+        return high - (high - low) * percentile
     if rule == 'thirds':
-        middle = (MIN_EQUITY + MAX_EQUITY) / 2
-        return pd.Series(np.select([percentile < 1 / 3, percentile < 2 / 3], [MAX_EQUITY, middle], MIN_EQUITY),
+        middle = (low + high) / 2
+        return pd.Series(np.select([percentile < 1 / 3, percentile < 2 / 3], [high, middle], low),
                          index=percentile.index).where(percentile.notna())
     raise ValueError(f'unknown rule {rule!r}')
 
@@ -131,7 +131,7 @@ def max_drawdown(returns):
     return float((wealth / wealth.cummax() - 1).min())
 
 
-def stats_for(result, cash):
+def stats_for(result, cash, low=MIN_EQUITY):
     r = result['return']
     years = len(r) / 12
     excess = r - cash.reindex(r.index)
@@ -141,7 +141,7 @@ def stats_for(result, cash):
             'sharpe': float(excess.mean() * 12 / vol),
             'max_drawdown': max_drawdown(r) * 100,
             'average_stock_weight': float(result['weight'].mean()) * 100,
-            'months_at_minimum': float((result['weight'] <= MIN_EQUITY + 1e-9).mean()) * 100,
+            'months_at_minimum': float((result['weight'] <= low + 1e-9).mean()) * 100,
             'turnover_per_year': float(result['turnover'].mean() * 12) * 100}
 
 
@@ -177,7 +177,7 @@ def _mean_t(series):
     return float(fit.tvalues[0])
 
 
-def contributions_only(target, returns, years=SAVING_YEARS, fixed=FIXED_MIX):
+def contributions_only(target, returns, fixed, years=SAVING_YEARS):
     """Over every `years`-long saving window (starting each January), invest 1 (real) a month,
     sending it to stocks or cash to move toward the target weight, never selling.
     Returns each window's final wealth relative to doing the same toward the fixed mix."""
@@ -208,7 +208,15 @@ def _route(window, target):
 
 # ---------------------------------------------------------------- run
 
-def run(shiller_path, t_bill_path=None):
+def rule_label(rule, low, high=MAX_EQUITY):
+    if rule == 'smooth':
+        return 'smooth'
+    return f'thirds ({high:.0%} / {(low + high) / 2:.0%} / {low:.0%})'
+
+
+def run(shiller_path, t_bill_path=None, low=MIN_EQUITY, high=MAX_EQUITY):
+    """Backtest stock weights between `low` and `high`, against a fixed mix at their midpoint."""
+    fixed_mix = (low + high) / 2
     df = load_shiller(shiller_path)
     returns = monthly_real_returns(df, load_t_bill(t_bill_path))
     start = max(returns['cash'].first_valid_index(), returns['stocks'].first_valid_index())
@@ -218,31 +226,31 @@ def run(shiller_path, t_bill_path=None):
     for key, (_, model) in SIGNALS.items():
         percentile = expanding_percentile(model_gap_real_time(df, model))
         for rule in RULES:
-            weights[(key, rule)] = stock_weight(percentile, rule)
+            weights[(key, rule)] = stock_weight(percentile, rule, low, high)
     common_start = max(start, *[w.shift(1).first_valid_index() for w in weights.values()])
     period = returns[(returns.index >= common_start) & (returns.index <= end)]
 
     def strategy(weight):
         return run_strategy(weight.reindex(df.index), returns).loc[period.index]
 
-    fixed = strategy(pd.Series(FIXED_MIX, index=df.index))
+    fixed = strategy(pd.Series(fixed_mix, index=df.index))
     all_stocks = strategy(pd.Series(1.0, index=df.index))
 
-    summary = [{'strategy': 'fixed_mix', 'label': f'Fixed {FIXED_MIX:.0%} stocks (benchmark)', 'signal': None, 'rule': None,
-                **stats_for(fixed, period['cash'])},
+    summary = [{'strategy': 'fixed_mix', 'label': f'Fixed {fixed_mix:.0%} stocks (benchmark)', 'signal': None, 'rule': None,
+                **stats_for(fixed, period['cash'], low)},
                {'strategy': 'all_stocks', 'label': '100% stocks', 'signal': None, 'rule': None,
-                **stats_for(all_stocks, period['cash']), **compare(all_stocks, fixed)}]
+                **stats_for(all_stocks, period['cash'], low), **compare(all_stocks, fixed)}]
     relative = []
     contributions = []
     current = []
     for (key, rule), weight in weights.items():
         result = strategy(weight)
         name = f'{key}_{rule}'
-        summary.append({'strategy': name, 'label': f'{SIGNALS[key][0]}, {RULES[rule].split(" (")[0].lower()}',
-                        'signal': key, 'rule': rule, **stats_for(result, period['cash']), **compare(result, fixed)})
+        summary.append({'strategy': name, 'label': f'{SIGNALS[key][0]}, {rule_label(rule, low, high)}',
+                        'signal': key, 'rule': rule, **stats_for(result, period['cash'], low), **compare(result, fixed)})
         ratio = (1 + result['return']).cumprod() / (1 + fixed['return']).cumprod()
         relative += [{'month': str(m), 'strategy': name, 'relative_wealth': round(float(v), 5)} for m, v in ratio.items()]
-        windows = contributions_only(weight, returns.loc[period.index])
+        windows = contributions_only(weight, returns.loc[period.index], fixed_mix)
         contributions.append({'strategy': name, 'label': summary[-1]['label'], 'windows': int(len(windows)),
                               'first_start': windows['start'].iloc[0], 'last_start': windows['start'].iloc[-1],
                               'share_ahead': float((windows['relative_wealth'] > 0).mean()) * 100,
@@ -255,18 +263,23 @@ def run(shiller_path, t_bill_path=None):
     ratio = (1 + all_stocks['return']).cumprod() / (1 + fixed['return']).cumprod()
     relative += [{'month': str(m), 'strategy': 'all_stocks', 'relative_wealth': round(float(v), 5)} for m, v in ratio.items()]
     return {'summary': summary, 'relative': relative, 'contributions': contributions, 'current': current,
-            'period': f'{period.index[0]} to {period.index[-1]}'}
+            'period': f'{period.index[0]} to {period.index[-1]}', 'low': low, 'high': high, 'fixed_mix': fixed_mix}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--shiller', required=True, help='path to Shiller ie_data.xls')
     parser.add_argument('--t-bill', help="path to a saved copy of Kenneth French's factor zip (downloaded if missing)")
+    parser.add_argument('--min-stocks', type=float, default=MIN_EQUITY,
+                        help=f'lowest stock share the rules hold, 0-1 (default {MIN_EQUITY}); the highest is 100%%')
     parser.add_argument('--out', help='directory for result JSON files')
     args = parser.parse_args(argv)
-    result = run(args.shiller, args.t_bill)
+    if not 0 <= args.min_stocks < MAX_EQUITY:
+        parser.error(f'--min-stocks must be from 0 to below {MAX_EQUITY}')
+    result = run(args.shiller, args.t_bill, low=args.min_stocks)
 
-    print(f"Period {result['period']}. Benchmark: fixed {FIXED_MIX:.0%} stocks, rebalanced monthly.\n")
+    print(f"Period {result['period']}. Stocks between {result['low']:.0%} and {result['high']:.0%}; "
+          f"benchmark: fixed {result['fixed_mix']:.0%} stocks, rebalanced monthly.\n")
     print(f"{'strategy':<44}{'real ret':>9}{'vol':>7}{'Sharpe':>8}{'max DD':>8}{'avg stk':>8}{'turn/yr':>8}"
           f"{'vs fixed':>9}{'t_NW':>7}{'boot p':>8}{'<1976':>7}{'>=1976':>7}")
     for s in result['summary']:
@@ -286,7 +299,8 @@ def main(argv=None):
         os.makedirs(args.out, exist_ok=True)
         meta = [{'label': 'allocation_backtest.py', 'value': open(__file__, encoding='utf-8').read(),
                  'type': 'code', 'lang': 'python'},
-                {'label': 'Input', 'value': f"Shiller ie_data.xls; Kenneth French 1-month T-bill rate; {result['period']}"}]
+                {'label': 'Input', 'value': f"Shiller ie_data.xls; Kenneth French 1-month T-bill rate; {result['period']}; "
+                                            f"stocks {result['low']:.0%}-{result['high']:.0%}"}]
         for name in ('summary', 'relative', 'contributions', 'current'):
             with open(os.path.join(args.out, f'allocation_{name}.json'), 'w') as f:
                 json.dump({'rows': _clean(result[name]), 'meta': meta}, f, allow_nan=False)

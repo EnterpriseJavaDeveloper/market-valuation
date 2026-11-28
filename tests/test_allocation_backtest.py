@@ -43,6 +43,12 @@ class RuleTest(unittest.TestCase):
         np.testing.assert_allclose(w.iloc[:3], [1.0, 0.9, 0.8])
         self.assertTrue(np.isnan(w.iloc[3]))
 
+    def test_other_ranges(self):
+        p = pd.Series([0.0, 0.5, 1.0])
+        np.testing.assert_allclose(ab.stock_weight(p, 'smooth', low=0.9), [1.0, 0.95, 0.9])
+        np.testing.assert_allclose(ab.stock_weight(p, 'thirds', low=0.9), [1.0, 0.95, 0.9])
+        self.assertEqual(ab.rule_label('thirds', 0.9), 'thirds (100% / 95% / 90%)')
+
 
 class BacktestTest(unittest.TestCase):
 
@@ -89,8 +95,8 @@ class ContributionsTest(unittest.TestCase):
 
     def test_windows_compare_to_fixed_mix(self):
         r = _returns(12 * 35)
-        target = pd.Series(ab.FIXED_MIX, index=r.index)
-        windows = ab.contributions_only(target, r, years=30)
+        target = pd.Series(0.9, index=r.index)
+        windows = ab.contributions_only(target, r, 0.9, years=30)
         self.assertGreater(len(windows), 0)
         np.testing.assert_allclose(windows['relative_wealth'], 0.0, atol=1e-12)
 
