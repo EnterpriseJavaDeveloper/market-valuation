@@ -29,6 +29,9 @@ from app.services.ShillerDataService import ShillerDataService
 import collections
 
 from app.services.StockQuoteService import StockQuoteService
+from app.services.MarketHoursService import MarketHoursService
+from app.services.earnings_growth import month_key, three_month_annualized, year_over_year
+from app.services.valuation_models import DEFAULT_MODEL, MODELS, UnknownModelError, describe_models, get_model
 from app.schemas.coefficients_schema import CoefficientsSchema
 from app.shared.database import db
 from app.shared.caching import cache
@@ -79,7 +82,7 @@ STOCK_QUOTE_INTERVAL_TASK_ID = 'stock-quote-interval-task-id'
 MARKET_DATA_INTERVAL_TASK_ID = 'market-data-interval-task-id'
 VALUATION_INTERVAL_TASK_ID = 'valuation-interval-task-id'
 FUTURE_VALUE_INTERVAL_TASK_ID = 'future-value-interval-task-id'
-SAVE_FAIR_MARKET_DATA_TASK_ID = 'save-fair-market-data-task-id'
+MONTHLY_VALUATIONS_TASK_ID = 'monthly-valuations-task-id'
 market_value_service = MarketValueService()
 fair_market_value_service = FairMarketValueService()
 stock_quote_service = StockQuoteService()
@@ -105,9 +108,9 @@ def cache_calculated_stock_data():
         cache.set(SP_QUOTE_CALCULATED, FairMarketValueService.calculate_fair_market_value())
 
 
-def save_fair_market_value():
+def save_monthly_valuations():
     with app.app_context():
-        fair_market_value_service.save_fair_market_value()
+        fair_market_value_service.save_monthly_valuations()
 
 
 with app.app_context():
@@ -118,13 +121,15 @@ with app.app_context():
                       next_run_time=datetime.now() + timedelta(seconds=10))
     scheduler.add_job(id='future-earnings-startup-task-id', func=download_future_earnings, trigger='date',
                       next_run_time=datetime.now() + timedelta(seconds=15))
-    scheduler.add_job(id='save-fair-market-value-startup-task-id', func=save_fair_market_value, trigger='date',
+    # One saved valuation per model per finished month (see save_monthly_valuations);
+    # the daily run only fills months that are missing.
+    scheduler.add_job(id='monthly-valuations-startup-task-id', func=save_monthly_valuations, trigger='date',
                       next_run_time=datetime.now() + timedelta(seconds=20))
     scheduler.add_job(id=STOCK_QUOTE_INTERVAL_TASK_ID, func=cache_quote, trigger='interval', seconds=60)
     scheduler.add_job(id=MARKET_DATA_INTERVAL_TASK_ID, func=cache_market_values, trigger='interval', hours=24)
     scheduler.add_job(id=FUTURE_VALUE_INTERVAL_TASK_ID, func=download_future_earnings, trigger='interval', hours=24)
     scheduler.add_job(id=VALUATION_INTERVAL_TASK_ID, func=cache_calculated_stock_data, trigger='interval', hours=24)
-    scheduler.add_job(id=SAVE_FAIR_MARKET_DATA_TASK_ID, func=save_fair_market_value, trigger='interval', hours=24)
+    scheduler.add_job(id=MONTHLY_VALUATIONS_TASK_ID, func=save_monthly_valuations, trigger='interval', hours=24)
     ShillerDataService.initialize_shiller_data()
 
 
@@ -132,14 +137,32 @@ with app.app_context():
 app.add_url_rule('/sp-data', view_func=StockDataView.as_view('stock_data'))
 
 
+def requested_model():
+    """The valuation model named by the ?model= query parameter, or the default."""
+    return get_model(request.args.get('model'))
+
+
+@app.errorhandler(UnknownModelError)
+def unknown_model(error):
+    return {'error': str(error), 'models': list(MODELS), 'default': DEFAULT_MODEL}, 400
+
+
+@app.route('/models')
+@cross_origin()
+def get_models():
+    """The valuation models a client can pass as ?model=, and which one is the default."""
+    return describe_models()
+
+
 @app.route('/valuation-data/<symbol>')
 @cross_origin()
 def get_valuation_data(symbol=None):
+    model = requested_model()
     dictionary = collections.OrderedDict()
-    dictionary['stock_valuation'] = FairMarketValueService.calculate_fair_market_value()
+    dictionary['model'] = model.name
+    dictionary['stock_valuation'] = FairMarketValueService.calculate_fair_market_value(model.name)
     dictionary['market_data'] = MarketValueService.download_market_values().to_dict()
-    coefficients = coefficients_schema.dump(ShillerDataService.initialize_shiller_data().get('coefficients'))
-    dictionary['equation_coefficients'] = coefficients  # Convert to dictionary
+    dictionary['equation_coefficients'] = coefficients_schema.dump(ShillerDataService.coefficients(model.name))
     dictionary['timestamp'] = datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
     return json.dumps(dictionary, indent=4)
 
@@ -152,6 +175,8 @@ def get_stock_quote(symbol=None):
         dictionary['market_quote'] = stock_quote_service.download_quote('^GSPC', '1d', '1m')
     else:
         dictionary['market_quote'] = stock_quote_service.download_quote(symbol, '1d', '1m')
+    # Lets clients poll often only while the market is open.
+    dictionary['market_status'] = MarketHoursService.status().to_dict()
     return json.dumps(dictionary, indent=4)
 
 
@@ -160,9 +185,9 @@ def get_stock_quote(symbol=None):
 def get_historical_data(symbol=None):
     dictionary = collections.OrderedDict()
     if symbol == GSPC:
-        # Retrieve historical data
-        historical_data = ShillerDataService.initialize_shiller_data().get('historicaldata')
-        dictionary['price_fairvalue'] = historical_data
+        model = requested_model()
+        dictionary['model'] = model.name
+        dictionary['price_fairvalue'] = with_shiller_earnings_growth(ShillerDataService.history(model.name))
 
         # Retrieve last_date
         last_date_str = ShillerDataService.initialize_shiller_data().get('lastdate')
@@ -170,8 +195,9 @@ def get_historical_data(symbol=None):
         if last_date_str:
             # Convert last_date to datetime object
             last_date = datetime.strptime(last_date_str, '%Y/%m/%d')
-            # Query Earnings table for rows with event_time greater than last_date
-            earnings = Earnings.query.filter(Earnings.event_time > last_date).all()
+            # Query Earnings table for this model's rows after last_date
+            earnings = Earnings.query.filter(Earnings.model == model.name,
+                                             Earnings.event_time > last_date).all()
 
             # Filter earnings to ensure event_time month is greater than last_date month
             earnings = [e for e in earnings if (e.event_time.year > last_date.year) or (
@@ -186,13 +212,16 @@ def get_historical_data(symbol=None):
                 last_row = list(group)[-1]
                 grouped_earnings.append(last_row)
 
-            # Convert event_time to YYYY/mm/dd format
-            for earning in grouped_earnings:
-                earning.event_time = earning.event_time.replace(day=1).strftime('%Y/%m/%d')
+            # Then months not saved yet, through today, valued on request. They
+            # all come after the saved months (and after the Shiller history).
+            grouped_earnings += [row for row in FairMarketValueService.provisional_valuations(model.name)
+                                 if (row.event_time.year, row.event_time.month) > (last_date.year, last_date.month)]
 
-            # Convert to dictionary format
-            earnings_schema = EarningsSchema(many=True)
-            earnings_dict = earnings_schema.dump(grouped_earnings)
+            # Dump, then label each row with the first of its month (YYYY/mm/dd).
+            # Formatting the dumped copy leaves the database objects untouched.
+            earnings_dict = EarningsSchema(many=True).dump(grouped_earnings)
+            for row, earning in zip(earnings_dict, grouped_earnings):
+                row['event_time'] = earning.event_time.replace(day=1).strftime('%Y/%m/%d')
 
             # Add to dictionary
             dictionary['calculated_price_fairvalue'] = earnings_dict
@@ -205,9 +234,35 @@ def get_historical_data(symbol=None):
 @app.route('/earnings/<symbol>')
 @cross_origin()
 def get_earnings(symbol=None):
-    all_earnings = Earnings.query.filter(Earnings.event_time.isnot(None)).distinct(func.date(Earnings.event_time)).all()
-    results = earnings_schema.dumps(all_earnings)
-    return results
+    model = requested_model()
+    all_earnings = (Earnings.query
+                    .filter(Earnings.model == model.name, Earnings.event_time.isnot(None))
+                    .distinct(func.date(Earnings.event_time))
+                    .order_by(func.date(Earnings.event_time)).all())
+    # Saved months, then the months not saved yet through today (provisional).
+    rows = earnings_schema.dump(all_earnings + FairMarketValueService.provisional_valuations(model.name))
+    return json.dumps(with_trailing_earnings_growth(rows))
+
+
+def with_trailing_earnings_growth(rows):
+    """Earnings rows with the growth and acceleration of their trailing EPS added."""
+    series = {month_key(r['event_time']): r['calculated_earnings'] for r in rows}
+    yoy, ann3 = year_over_year(series), three_month_annualized(series)
+    for row in rows:
+        month = month_key(row['event_time'])
+        row.update(yoy[month])
+        row.update(ann3[month])
+    return rows
+
+
+def with_shiller_earnings_growth(history):
+    """Copies of the Shiller history rows with year-over-year growth and
+    acceleration of Shiller's reported (nominal) earnings added."""
+    series = {month_key(r['date']): r['actualearnings'] for r in history}
+    yoy = year_over_year(series)
+    return [{**row, 'earnings_yoy_growth': yoy[month_key(row['date'])]['yoy_growth'],
+             'earnings_yoy_acceleration': yoy[month_key(row['date'])]['yoy_acceleration']}
+            for row in history]
 
 
 @app.route('/login', methods=['POST'])

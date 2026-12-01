@@ -1,0 +1,2 @@
+# Extra dependencies for the offline analyses in this folder (the app's are in ../requirements.txt).
+statsmodels~=0.15.0
