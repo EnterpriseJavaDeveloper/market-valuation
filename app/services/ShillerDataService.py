@@ -248,12 +248,7 @@ class ShillerDataService:
         Shiller's newest row is the average of the month so far, so a month
         counts as final only once the file also has a row for the month after.
         """
-        rows = {}
-        for raw_date, price, rate in zip(df['Date'], pd.to_numeric(df['P'], errors='coerce'),
-                                         pd.to_numeric(df['Rate GS10'], errors='coerce')):
-            m = _shiller_month(raw_date)
-            if m is not None and pd.notna(price) and pd.notna(rate):
-                rows[m] = MonthMarketData(price=float(price), treasury_yield=float(rate))
+        rows = cls._market_rows(df)
         if month not in rows:
             raise ValueError(f"no Shiller price and 10-year yield for {month:%Y-%m} in {cls.file}")
         following = month + relativedelta(months=1)
@@ -261,6 +256,37 @@ class ShillerDataService:
             raise MonthNotFinal(f"Shiller's {month:%Y-%m} average is not final yet "
                                 f"(no {following:%Y-%m} row in {cls.file})")
         return rows[month]
+
+    @classmethod
+    def latest_treasury_yield(cls):
+        """The newest 10-year Treasury yield (%) in the Shiller data and its month.
+
+        The newest month may be an average of only part of the month; as a
+        fallback for a live quote, that is still the most current figure.
+        """
+        if not os.path.exists(cls.file):
+            cls.fetch_data_file()
+        df = pd.read_excel(cls.file, sheet_name='Data', skiprows=range(0, 7), skipfooter=1, usecols='A:B,G')
+        return cls.latest_treasury_yield_from_frame(df)
+
+    @classmethod
+    def latest_treasury_yield_from_frame(cls, df):
+        rows = cls._market_rows(df)
+        if not rows:
+            raise ValueError(f"no 10-year yield in {cls.file}")
+        month = max(rows)
+        return rows[month].treasury_yield, month
+
+    @staticmethod
+    def _market_rows(df):
+        """Each month's price and 10-year yield, for months that have both."""
+        rows = {}
+        for raw_date, price, rate in zip(df['Date'], pd.to_numeric(df['P'], errors='coerce'),
+                                         pd.to_numeric(df['Rate GS10'], errors='coerce')):
+            m = _shiller_month(raw_date)
+            if m is not None and pd.notna(price) and pd.notna(rate):
+                rows[m] = MonthMarketData(price=float(price), treasury_yield=float(rate))
+        return rows
 
     @classmethod
     def fetch_data_file(cls, session=None):

@@ -1,3 +1,4 @@
+import logging
 import urllib.request as ul
 
 from bs4 import BeautifulSoup as soup
@@ -10,6 +11,8 @@ from app.services.StockQuoteService import StockQuoteService
 
 REQUEST_TIMEOUT_SECONDS = 30
 
+logger = logging.getLogger(__name__)
+
 
 class MarketValueService:
 
@@ -18,9 +21,7 @@ class MarketValueService:
     @classmethod
     @cache.cached(timeout=86400, key_prefix='market_values')
     def download_market_values(cls):
-        # Get Treasury yield from web
-        page_soup = cls.get_page_soup(cls.treasury_url)
-        treasury_yield = float(page_soup.find('span', {'class': 'QuoteStrip-lastPrice'}).contents[0][:-1])
+        treasury_yield = cls.treasury_yield()
 
         # Dividend and its growth come from the Shiller data the regression is
         # fit on: it is monthly, while multpl's growth figure is annual and
@@ -39,6 +40,19 @@ class MarketValueService:
         return MarketData(pe_ratio, div_yield, treasury_yield,
                           dividend_data.dividend, dividend_data.as_of,
                           dividend_data.growth_pct, dividend_data.as_of)
+
+    @classmethod
+    def treasury_yield(cls):
+        """The live 10-year Treasury yield from CNBC, or Shiller's latest monthly
+        figure if CNBC is unreachable or its page has changed."""
+        try:
+            page_soup = cls.get_page_soup(cls.treasury_url)
+            return float(page_soup.find('span', {'class': 'QuoteStrip-lastPrice'}).contents[0].rstrip('%'))
+        except Exception as error:  # network failure or an unexpected page layout
+            treasury_yield, month = ShillerDataService.latest_treasury_yield()
+            logger.warning(f'CNBC 10-year yield unavailable ({error!r}); using Shiller\'s '
+                           f'{month:%Y-%m} average of {treasury_yield}%')
+            return treasury_yield
 
     @staticmethod
     def ratios(price, trailing_earnings, dividend):

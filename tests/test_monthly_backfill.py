@@ -90,6 +90,9 @@ class MonthMarketDataTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '2026-12'):
             ShillerDataService.month_market_data_from_frame(self.FRAME, date(2026, 12, 1))
 
+    def test_latest_treasury_yield_is_the_newest_month_even_if_partial(self):
+        self.assertEqual(ShillerDataService.latest_treasury_yield_from_frame(self.FRAME), (4.88, date(2026, 11, 1)))
+
     def test_month_not_in_file_is_an_error(self):
         with self.assertRaisesRegex(ValueError, '2027-01'):
             ShillerDataService.month_market_data_from_frame(self.FRAME, date(2027, 1, 1))
